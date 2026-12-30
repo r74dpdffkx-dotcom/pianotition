@@ -9,6 +9,9 @@
  *  - rms / onsetFlux / noiseFloor: adaptive silence gate
  */
 
+import type { PianoTuningProfile } from '../types/score';
+import { getKeyFreqHz, TOLERANCE_MULTIPLIERS } from './pianoTuning';
+
 export const FFT_SIZE = 8192;
 export const NUM_KEYS = 88;
 export const MIDI_MIN = 21; // A0
@@ -42,6 +45,15 @@ export interface DspFrame {
   topPitches: number[]; // top detected MIDI pitches
 }
 
+const DEFAULT_TUNING: PianoTuningProfile = {
+  enabled: false,
+  a4Hz: 440,
+  globalCents: 0,
+  tolerance: 'standard',
+  points: [],
+  calibratedAt: null,
+};
+
 export class AudioDsp {
   readonly sampleRate: number;
   readonly fftSize: number;
@@ -55,12 +67,13 @@ export class AudioDsp {
   private readonly twIm: Float32Array;
   private readonly prevPitchAct: Float32Array;
   private readonly prevPitchLog: Float32Array;
-  private readonly binWeights: { bins: Uint16Array; weights: Float32Array; harm: number }[][];
+  private binWeights: { bins: Uint16Array; weights: Float32Array; harm: number }[][];
+  private tuningProfile: PianoTuningProfile = DEFAULT_TUNING;
   private noiseFloor = 0.004;
   private initialized = false;
   private sensitivity = 1.0;
 
-  constructor(sampleRate = 44100, fftSize = FFT_SIZE) {
+  constructor(sampleRate = 44100, fftSize = FFT_SIZE, tuningProfile?: PianoTuningProfile | null) {
     this.sampleRate = sampleRate;
     this.fftSize = fftSize;
     this.halfN = fftSize >> 1;
@@ -103,20 +116,32 @@ export class AudioDsp {
       this.twIm[i] = Math.sin(angle);
     }
 
-    // Precompute narrow Gaussian harmonic templates for all 88 keys
-    const df = sampleRate / fftSize;
+    this.tuningProfile = tuningProfile ? { ...tuningProfile } : DEFAULT_TUNING;
     this.binWeights = new Array(NUM_KEYS);
+    this.rebuildBinWeights();
+  }
+
+  private rebuildBinWeights(): void {
+    const df = this.sampleRate / this.fftSize;
+    const tolMul = this.tuningProfile.enabled
+      ? TOLERANCE_MULTIPLIERS[this.tuningProfile.tolerance] ?? 1.0
+      : 1.0;
+
     for (let k = 0; k < NUM_KEYS; k++) {
       const midi = MIDI_MIN + k;
-      const f0 = midiToFreq(midi);
+      const f0 = getKeyFreqHz(midi, this.tuningProfile);
       const B = pianoInharmonicity(midi);
       const harms: { bins: Uint16Array; weights: Float32Array; harm: number }[] = [];
       const maxH = midi < 48 ? 5 : midi < 72 ? 4 : midi < 90 ? 3 : 2;
       for (let h = 1; h <= maxH; h++) {
         const fh = h * f0 * Math.sqrt(1 + B * h * h);
-        if (fh >= sampleRate * 0.45) break;
+        if (fh >= this.sampleRate * 0.45) break;
         const center = fh / df;
-        const sigmaBins = Math.max(0.85, Math.min(2.6, 0.012 * center + 0.72));
+        const baseSigma = Math.max(0.85, Math.min(2.6, 0.012 * center + 0.72));
+        // Cap widened sigma so adjacent semitones never smear into each other
+        const semiBins = center * 0.059463; // 2^(1/12) - 1
+        const maxSigma = midi < 48 ? Math.max(0.95, 0.025 * center + 0.55) : Math.max(1.05, Math.min(4.2, semiBins * 0.42));
+        const sigmaBins = Math.min(maxSigma, baseSigma * tolMul);
         const b0 = Math.max(1, Math.floor(center - 2.6 * sigmaBins));
         const b1 = Math.min(this.halfN - 1, Math.ceil(center + 2.6 * sigmaBins));
         const len = b1 - b0 + 1;
@@ -137,6 +162,15 @@ export class AudioDsp {
       }
       this.binWeights[k] = harms;
     }
+  }
+
+  setTuningProfile(profile?: PianoTuningProfile | null): void {
+    this.tuningProfile = profile ? { ...profile, points: [...profile.points] } : DEFAULT_TUNING;
+    this.rebuildBinWeights();
+  }
+
+  getTuningProfile(): PianoTuningProfile {
+    return this.tuningProfile;
   }
 
   setSensitivity(s: number): void {

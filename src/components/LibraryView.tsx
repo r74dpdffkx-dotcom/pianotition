@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  AudioWaveform,
   BookOpen,
   ChevronRight,
   Clock,
@@ -7,6 +8,7 @@ import {
   Filter,
   Heart,
   Music2,
+  Pin,
   Ruler,
   Search,
   Sparkles,
@@ -19,6 +21,7 @@ import {
   PIANO_YEARS_ORDER,
   type CatalogEntry,
   type CatalogResponse,
+  type PianoTuningProfile,
   type PianoYearsLabel,
   type UserFavoriteRecord,
 } from '../types/score';
@@ -30,16 +33,20 @@ interface Props {
   favorites: Record<string, UserFavoriteRecord>;
   pxPerMm: number;
   isCalibrated: boolean;
+  pianoTuning: PianoTuningProfile;
   onOpenScore: (entry: CatalogEntry) => void;
   onToggleFavorite: (scoreId: string) => void;
+  onTogglePin: (scoreId: string) => void;
   onDeleteUserScore: (scoreId: string) => void;
   onOpenImport: () => void;
   onOpenCalibration: () => void;
+  onOpenTuning: () => void;
   onOpenInstall: () => void;
 }
 
 type LibraryTab =
   | 'all'
+  | 'pinned'
   | 'composers'
   | 'years'
   | 'difficulty'
@@ -101,11 +108,14 @@ export default function LibraryView({
   favorites,
   pxPerMm,
   isCalibrated,
+  pianoTuning,
   onOpenScore,
   onToggleFavorite,
+  onTogglePin,
   onDeleteUserScore,
   onOpenImport,
   onOpenCalibration,
+  onOpenTuning,
   onOpenInstall,
 }: Props) {
   const [tab, setTab] = useState<LibraryTab>('all');
@@ -154,6 +164,7 @@ export default function LibraryView({
     const tokens = q ? q.split(/\s+/) : [];
     const list = allScores.filter((s) => {
       if (tab === 'favorites' && !favorites[s.id]?.isFavorite) return false;
+      if (tab === 'pinned' && !favorites[s.id]?.isPinned) return false;
       if (tab === 'imports' && !s.isUserImport) return false;
       if (selectedComposer && s.composer !== selectedComposer) return false;
       if (selectedYear && s.pianoYears !== selectedYear) return false;
@@ -171,6 +182,11 @@ export default function LibraryView({
     });
 
     list.sort((a, b) => {
+      if (tab === 'pinned') {
+        const pa = favorites[a.id]?.pinnedAt ?? 0;
+        const pb = favorites[b.id]?.pinnedAt ?? 0;
+        if (pa !== pb) return pb - pa;
+      }
       switch (sortBy) {
         case 'title':
           return a.title.localeCompare(b.title, 'fr');
@@ -214,6 +230,12 @@ export default function LibraryView({
     () => Object.values(favorites).filter((f) => f.isFavorite).length,
     [favorites]
   );
+  const pinnedScores = useMemo(() => {
+    const list = allScores.filter((s) => Boolean(favorites[s.id]?.isPinned));
+    list.sort((a, b) => (favorites[b.id]?.pinnedAt ?? 0) - (favorites[a.id]?.pinnedAt ?? 0));
+    return list;
+  }, [allScores, favorites]);
+  const pinCount = pinnedScores.length;
 
   // Quick-launch iconic starter works
   const starterPicks = useMemo(() => {
@@ -270,6 +292,20 @@ export default function LibraryView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={onOpenTuning}
+              className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
+                pianoTuning.enabled
+                  ? 'border border-amber-400/40 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                  : 'glass-pill text-slate-200 hover:bg-white/10'
+              }`}
+              title="Calibrer l'accordage du piano"
+            >
+              <AudioWaveform className="h-3.5 w-3.5" />
+              <span>
+                {pianoTuning.enabled ? `${Math.round(pianoTuning.a4Hz)} Hz` : 'Accord'}
+              </span>
+            </button>
             <button
               onClick={onOpenCalibration}
               className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
@@ -340,6 +376,7 @@ export default function LibraryView({
             {(
               [
                 ['all', 'Toutes les œuvres'],
+                ['pinned', `Épinglées (${pinCount})`],
                 ['composers', 'Par compositeur'],
                 ['years', 'Par années de piano'],
                 ['difficulty', 'Par difficulté'],
@@ -521,36 +558,116 @@ export default function LibraryView({
         {/* Featured quick-browse shelf when on All tab without search */}
         {tab === 'all' && !query && activeFiltersCount === 0 && !loading && (
           <>
+            {pinnedScores.length > 0 && (
+              <section>
+                <div className="mb-2.5 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Pin className="h-4 w-4 text-amber-300" fill="currentColor" />
+                    <h2 className="text-sm font-semibold text-white">
+                      Partitions épinglées ({pinCount})
+                    </h2>
+                  </div>
+                  {pinCount > 4 && (
+                    <button
+                      onClick={() => setTab('pinned')}
+                      className="text-xs font-medium text-amber-300 hover:underline"
+                    >
+                      Tout voir
+                    </button>
+                  )}
+                </div>
+                <div className="no-scrollbar flex gap-2.5 overflow-x-auto pb-1">
+                  {pinnedScores.map((s) => {
+                    const lastM = favorites[s.id]?.lastMeasure ?? 0;
+                    return (
+                      <div
+                        key={s.id}
+                        className="group relative flex w-64 shrink-0 flex-col justify-between rounded-2xl border border-amber-400/30 bg-amber-500/[0.06] p-3.5 text-left transition hover:border-amber-300/60 hover:bg-amber-500/[0.11]"
+                      >
+                        <button
+                          onClick={() => onOpenScore(s)}
+                          className="w-full text-left"
+                        >
+                          <div className="flex items-center justify-between gap-2 pr-7">
+                            <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${YEAR_COLORS[s.pianoYears]}`}>
+                              {s.pianoYears}
+                            </span>
+                            {lastM > 1 ? (
+                              <span className="rounded-full bg-amber-400/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                                Mes. {lastM}
+                              </span>
+                            ) : (
+                              <span className="text-[11px] text-slate-400">Niv. {s.difficulty}/9</span>
+                            )}
+                          </div>
+                          <div className="mt-2 line-clamp-2 text-sm font-semibold text-white group-hover:text-amber-100">
+                            {s.title}
+                          </div>
+                          <div className="mt-0.5 truncate text-xs text-slate-400">{s.composer}</div>
+                          <div className="mt-3 flex items-center justify-between text-[11px] text-slate-400">
+                            <span>{s.keyLabel} · {fmtDuration(s.durationSec)}</span>
+                            <ChevronRight className="h-3.5 w-3.5 text-amber-300" />
+                          </div>
+                        </button>
+                        <button
+                          onClick={() => onTogglePin(s.id)}
+                          className="absolute right-2.5 top-2.5 rounded-full bg-black/30 p-1.5 text-amber-300 transition hover:bg-black/50 hover:text-amber-100"
+                          title="Désépingler"
+                          aria-label="Désépingler cette partition"
+                        >
+                          <Pin className="h-3.5 w-3.5" fill="currentColor" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
             <section>
               <div className="mb-2.5 flex items-center gap-2">
                 <Sparkles className="h-4 w-4 text-[#7C9BFF]" />
                 <h2 className="text-sm font-semibold text-white">Incontournables pour démarrer</h2>
               </div>
               <div className="no-scrollbar flex gap-2.5 overflow-x-auto pb-1">
-                {starterPicks.map((s) => (
-                  <button
-                    key={s.id}
-                    onClick={() => onOpenScore(s)}
-                    className="glass-pill group flex w-64 shrink-0 flex-col justify-between rounded-2xl p-3.5 text-left transition hover:border-[#5B7CFF]/60 hover:bg-[#1A223B]"
-                  >
-                    <div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${YEAR_COLORS[s.pianoYears]}`}>
-                          {s.pianoYears}
-                        </span>
-                        <span className="text-[11px] text-slate-400">Niv. {s.difficulty}/9</span>
-                      </div>
-                      <div className="mt-2 line-clamp-2 text-sm font-semibold text-white group-hover:text-[#A5BCFF]">
-                        {s.title}
-                      </div>
-                      <div className="mt-0.5 text-xs text-slate-400">{s.composer}</div>
+                {starterPicks.map((s) => {
+                  const isPin = Boolean(favorites[s.id]?.isPinned);
+                  return (
+                    <div
+                      key={s.id}
+                      className={`glass-pill group relative flex w-64 shrink-0 flex-col justify-between rounded-2xl p-3.5 text-left transition hover:border-[#5B7CFF]/60 hover:bg-[#1A223B] ${
+                        isPin ? 'border-amber-400/35' : ''
+                      }`}
+                    >
+                      <button onClick={() => onOpenScore(s)} className="w-full text-left">
+                        <div className="flex items-center justify-between gap-2 pr-7">
+                          <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${YEAR_COLORS[s.pianoYears]}`}>
+                            {s.pianoYears}
+                          </span>
+                          <span className="text-[11px] text-slate-400">Niv. {s.difficulty}/9</span>
+                        </div>
+                        <div className="mt-2 line-clamp-2 text-sm font-semibold text-white group-hover:text-[#A5BCFF]">
+                          {s.title}
+                        </div>
+                        <div className="mt-0.5 text-xs text-slate-400">{s.composer}</div>
+                        <div className="mt-3 flex items-center justify-between text-[11px] text-slate-400">
+                          <span>{s.keyLabel} · {fmtDuration(s.durationSec)}</span>
+                          <ChevronRight className="h-3.5 w-3.5 text-[#7C9BFF]" />
+                        </div>
+                      </button>
+                      <button
+                        onClick={() => onTogglePin(s.id)}
+                        className={`absolute right-2.5 top-2.5 rounded-full p-1.5 transition ${
+                          isPin ? 'text-amber-300' : 'text-slate-500 hover:bg-white/10 hover:text-amber-200'
+                        }`}
+                        title={isPin ? 'Désépingler' : 'Épingler'}
+                        aria-label={isPin ? 'Désépingler cette partition' : 'Épingler cette partition'}
+                      >
+                        <Pin className="h-3.5 w-3.5" fill={isPin ? 'currentColor' : 'none'} />
+                      </button>
                     </div>
-                    <div className="mt-3 flex items-center justify-between text-[11px] text-slate-400">
-                      <span>{s.keyLabel} · {fmtDuration(s.durationSec)}</span>
-                      <ChevronRight className="h-3.5 w-3.5 text-[#7C9BFF]" />
-                    </div>
-                  </button>
-                ))}
+                  );
+                })}
               </div>
             </section>
 
@@ -757,7 +874,7 @@ export default function LibraryView({
         )}
 
         {/* Score cards list */}
-        {(tab === 'all' || tab === 'favorites' || tab === 'imports') && (
+        {(tab === 'all' || tab === 'pinned' || tab === 'favorites' || tab === 'imports') && (
           <section>
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs text-slate-400">
@@ -765,6 +882,7 @@ export default function LibraryView({
                 <span>
                   {filtered.length.toLocaleString('fr-FR')} résultat{filtered.length > 1 ? 's' : ''}
                   {` · Calibrage ${pxPerMm.toFixed(2)} px/mm`}
+                  {pianoTuning.enabled ? ` · Accord ${Math.round(pianoTuning.a4Hz)} Hz` : ''}
                 </span>
               </div>
               <select
@@ -789,10 +907,20 @@ export default function LibraryView({
               </div>
             ) : visibleSlice.length === 0 ? (
               <div className="glass-pill rounded-3xl px-6 py-12 text-center">
-                <Music2 className="mx-auto mb-3 h-10 w-10 text-slate-500" />
-                <div className="text-sm font-medium text-white">Aucune partition ne correspond à ces critères</div>
+                {tab === 'pinned' ? (
+                  <Pin className="mx-auto mb-3 h-10 w-10 text-slate-500" />
+                ) : (
+                  <Music2 className="mx-auto mb-3 h-10 w-10 text-slate-500" />
+                )}
+                <div className="text-sm font-medium text-white">
+                  {tab === 'pinned'
+                    ? 'Aucune partition épinglée pour le moment'
+                    : 'Aucune partition ne correspond à ces critères'}
+                </div>
                 <p className="mt-1 text-xs text-slate-400">
-                  {tab === 'imports'
+                  {tab === 'pinned'
+                    ? 'Touchez l’épingle sur une carte ou dans le lecteur pour la retrouver ici instantanément.'
+                    : tab === 'imports'
                     ? 'Importez vos propres fichiers MusicXML, MXL, MIDI ou Kern.'
                     : 'Essayez de modifier votre recherche ou de réinitialiser les filtres.'}
                 </p>
@@ -802,6 +930,13 @@ export default function LibraryView({
                     className="cobalt-pill mt-4 rounded-full px-5 py-2 text-xs font-semibold"
                   >
                     Importer une partition
+                  </button>
+                ) : tab === 'pinned' ? (
+                  <button
+                    onClick={() => setTab('all')}
+                    className="cobalt-pill mt-4 rounded-full px-5 py-2 text-xs font-semibold"
+                  >
+                    Parcourir le catalogue
                   </button>
                 ) : (
                   <button
@@ -817,10 +952,13 @@ export default function LibraryView({
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                   {visibleSlice.map((s) => {
                     const isFav = Boolean(favorites[s.id]?.isFavorite);
+                    const isPin = Boolean(favorites[s.id]?.isPinned);
                     return (
                       <div
                         key={s.id}
-                        className="glass-pill group flex flex-col justify-between rounded-2xl p-3.5 transition hover:border-[#5B7CFF]/55 hover:bg-[#19213A]"
+                        className={`glass-pill group flex flex-col justify-between rounded-2xl p-3.5 transition hover:border-[#5B7CFF]/55 hover:bg-[#19213A] ${
+                          isPin ? 'border-amber-400/35 bg-amber-500/[0.04]' : ''
+                        }`}
                       >
                         <button onClick={() => onOpenScore(s)} className="w-full text-left">
                           <div className="flex items-start justify-between gap-2">
@@ -867,6 +1005,16 @@ export default function LibraryView({
                                 <Trash2 className="h-3.5 w-3.5" />
                               </button>
                             )}
+                            <button
+                              onClick={() => onTogglePin(s.id)}
+                              className={`rounded-full p-1 transition ${
+                                isPin ? 'text-amber-300' : 'text-slate-500 hover:text-amber-200'
+                              }`}
+                              title={isPin ? 'Désépingler' : 'Épingler'}
+                              aria-label={isPin ? 'Désépingler cette partition' : 'Épingler cette partition'}
+                            >
+                              <Pin className="h-3.5 w-3.5" fill={isPin ? 'currentColor' : 'none'} />
+                            </button>
                             <button
                               onClick={() => onToggleFavorite(s.id)}
                               className={`rounded-full p-1 transition ${

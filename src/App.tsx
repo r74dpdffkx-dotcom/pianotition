@@ -3,6 +3,7 @@ import CalibrationModal from './components/CalibrationModal';
 import ImportModal from './components/ImportModal';
 import InstallModal from './components/InstallModal';
 import LibraryView from './components/LibraryView';
+import PianoTuningModal from './components/PianoTuningModal';
 import ScoreReaderView from './components/ScoreReaderView';
 import { applyIosTopBarClass } from './lib/iosPwa';
 import { fetchCatalog, fetchScoreById } from './lib/scoreRepository';
@@ -65,6 +66,7 @@ export default function App() {
 
   const [showImport, setShowImport] = useState(false);
   const [showCalibration, setShowCalibration] = useState(false);
+  const [showTuning, setShowTuning] = useState(false);
   const [showInstall, setShowInstall] = useState(false);
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const scoreReqIdRef = useRef(0);
@@ -173,6 +175,27 @@ export default function App() {
       const nextRec: UserFavoriteRecord = {
         scoreId,
         isFavorite: !(ex?.isFavorite ?? false),
+        isPinned: ex?.isPinned ?? false,
+        pinnedAt: ex?.pinnedAt ?? null,
+        lastMeasure: ex?.lastMeasure ?? 1,
+        customBpm: ex?.customBpm ?? null,
+        practiceCount: ex?.practiceCount ?? 0,
+        updatedAt: Date.now(),
+      };
+      void saveFavorite(nextRec);
+      return { ...prev, [scoreId]: nextRec };
+    });
+  }, []);
+
+  const togglePin = useCallback((scoreId: string) => {
+    setFavorites((prev) => {
+      const ex = Object.prototype.hasOwnProperty.call(prev, scoreId) ? prev[scoreId] : undefined;
+      const nextPinned = !(ex?.isPinned ?? false);
+      const nextRec: UserFavoriteRecord = {
+        scoreId,
+        isFavorite: ex?.isFavorite ?? false,
+        isPinned: nextPinned,
+        pinnedAt: nextPinned ? Date.now() : null,
         lastMeasure: ex?.lastMeasure ?? 1,
         customBpm: ex?.customBpm ?? null,
         practiceCount: ex?.practiceCount ?? 0,
@@ -194,6 +217,8 @@ export default function App() {
         const nextRec: UserFavoriteRecord = {
           scoreId: activeScore.id,
           isFavorite: ex?.isFavorite ?? false,
+          isPinned: ex?.isPinned ?? false,
+          pinnedAt: ex?.pinnedAt ?? null,
           lastMeasure: measureNum,
           customBpm: ex?.customBpm ?? null,
           practiceCount: (ex?.practiceCount ?? 0) + (ex ? 0 : 1),
@@ -235,6 +260,12 @@ export default function App() {
       : null;
   }, [activeEntry, catalog]);
 
+  const activeIsPinned = Boolean(
+    activeScore && Object.prototype.hasOwnProperty.call(favorites, activeScore.id)
+      ? favorites[activeScore.id]?.isPinned
+      : false
+  );
+
   return (
     <>
       {activeScore && activeEntry ? (
@@ -244,6 +275,8 @@ export default function App() {
           workGroup={activeWorkGroup}
           allEntriesMap={allEntriesMap}
           prefs={prefs}
+          isPinned={activeIsPinned}
+          onTogglePin={() => togglePin(activeScore.id)}
           onUpdatePrefs={updatePrefs}
           onBack={() => {
             scoreReqIdRef.current++;
@@ -252,6 +285,7 @@ export default function App() {
           }}
           onSwitchScoreId={openScoreById}
           onOpenCalibration={() => setShowCalibration(true)}
+          onOpenTuning={() => setShowTuning(true)}
           onProgressUpdate={handleProgressUpdate}
         />
       ) : (
@@ -262,11 +296,14 @@ export default function App() {
           favorites={favorites}
           pxPerMm={prefs.pxPerMm}
           isCalibrated={prefs.isCalibrated}
+          pianoTuning={prefs.pianoTuning}
           onOpenScore={(ent) => void openScoreByEntry(ent)}
           onToggleFavorite={toggleFavorite}
+          onTogglePin={togglePin}
           onDeleteUserScore={(id) => void handleDeleteUserScore(id)}
           onOpenImport={() => setShowImport(true)}
           onOpenCalibration={() => setShowCalibration(true)}
+          onOpenTuning={() => setShowTuning(true)}
           onOpenInstall={() => setShowInstall(true)}
         />
       )}
@@ -294,6 +331,14 @@ export default function App() {
           prefs={prefs}
           onSave={updatePrefs}
           onClose={() => setShowCalibration(false)}
+        />
+      )}
+
+      {showTuning && (
+        <PianoTuningModal
+          tuning={prefs.pianoTuning}
+          onSave={(nextTuning) => updatePrefs({ pianoTuning: nextTuning })}
+          onClose={() => setShowTuning(false)}
         />
       )}
 

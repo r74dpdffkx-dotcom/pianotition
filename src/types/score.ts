@@ -167,9 +167,28 @@ export type ReaderTheme = 'night' | 'ivory';
 export type ViewMode = 'ribbon' | 'page';
 export type IosTopBarMode = 'auto' | 'always' | 'off';
 
+export type TuningTolerance = 'standard' | 'soft' | 'wide';
+
+export interface PianoTuningPoint {
+  midi: number;
+  cents: number; // deviation in cents vs equal temperament A4=440
+  freqHz: number;
+}
+
+export interface PianoTuningProfile {
+  enabled: boolean;
+  a4Hz: number; // 410..472 (default 440)
+  globalCents: number; // 1200 * log2(a4Hz / 440)
+  tolerance: TuningTolerance;
+  points: PianoTuningPoint[];
+  calibratedAt: number | null;
+}
+
 export interface UserFavoriteRecord {
   scoreId: string;
   isFavorite: boolean;
+  isPinned?: boolean;
+  pinnedAt?: number | null;
   lastMeasure: number;
   customBpm: number | null;
   practiceCount: number;
@@ -192,6 +211,7 @@ export interface UserPreferences {
   showFingerings: boolean;
   metronomeEnabled: boolean;
   iosTopBarMode: IosTopBarMode;
+  pianoTuning: PianoTuningProfile;
 }
 
 export const FLAG_TIE_START = 1;

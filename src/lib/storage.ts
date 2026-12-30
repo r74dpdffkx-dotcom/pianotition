@@ -3,7 +3,10 @@ import type {
   HandMode,
   IosTopBarMode,
   PianoScore,
+  PianoTuningPoint,
+  PianoTuningProfile,
   ReaderTheme,
+  TuningTolerance,
   UserFavoriteRecord,
   UserPreferences,
   ViewMode,
@@ -23,11 +26,57 @@ const VALID_VIEWS: ViewMode[] = ['ribbon', 'page'];
 const VALID_FOLLOW: FollowMode[] = ['flow', 'wait'];
 const VALID_HANDS: HandMode[] = ['both', 'rh', 'lh'];
 const VALID_TOP_BAR: IosTopBarMode[] = ['auto', 'always', 'off'];
+const VALID_TOLERANCES: TuningTolerance[] = ['standard', 'soft', 'wide'];
 
 function clampNum(val: unknown, min: number, max: number, fallback: number): number {
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, n));
+}
+
+export function getDefaultPianoTuning(): PianoTuningProfile {
+  return {
+    enabled: false,
+    a4Hz: 440,
+    globalCents: 0,
+    tolerance: 'standard',
+    points: [],
+    calibratedAt: null,
+  };
+}
+
+function sanitizePianoTuning(raw: unknown, fallback: PianoTuningProfile): PianoTuningProfile {
+  if (!raw || typeof raw !== 'object') return fallback;
+  const obj = raw as Record<string, unknown>;
+  const a4Hz = clampNum(obj.a4Hz, 410, 472, fallback.a4Hz);
+  const globalCents = Math.round(1200 * Math.log2(a4Hz / 440) * 10) / 10;
+  const tolerance = VALID_TOLERANCES.includes(obj.tolerance as TuningTolerance)
+    ? (obj.tolerance as TuningTolerance)
+    : fallback.tolerance;
+  const points: PianoTuningPoint[] = [];
+  if (Array.isArray(obj.points)) {
+    for (const item of obj.points.slice(0, 16)) {
+      if (!item || typeof item !== 'object') continue;
+      const p = item as Record<string, unknown>;
+      const midi = Math.round(clampNum(p.midi, 21, 108, -1));
+      const cents = clampNum(p.cents, -120, 120, NaN);
+      const freqHz = clampNum(p.freqHz, 20, 5000, NaN);
+      if (midi >= 21 && midi <= 108 && Number.isFinite(cents) && Number.isFinite(freqHz)) {
+        points.push({ midi, cents: Math.round(cents * 10) / 10, freqHz: Math.round(freqHz * 100) / 100 });
+      }
+    }
+    points.sort((a, b) => a.midi - b.midi);
+  }
+  const calibratedAt =
+    typeof obj.calibratedAt === 'number' && Number.isFinite(obj.calibratedAt) ? obj.calibratedAt : null;
+  return {
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : fallback.enabled,
+    a4Hz: Math.round(a4Hz * 100) / 100,
+    globalCents,
+    tolerance,
+    points,
+    calibratedAt,
+  };
 }
 
 function sanitizePreferences(raw: unknown, fallback: UserPreferences): UserPreferences {
@@ -60,6 +109,7 @@ function sanitizePreferences(raw: unknown, fallback: UserPreferences): UserPrefe
     iosTopBarMode: VALID_TOP_BAR.includes(obj.iosTopBarMode as IosTopBarMode)
       ? (obj.iosTopBarMode as IosTopBarMode)
       : fallback.iosTopBarMode,
+    pianoTuning: sanitizePianoTuning(obj.pianoTuning, fallback.pianoTuning),
   };
 }
 
@@ -81,6 +131,7 @@ export function getDefaultPreferences(): UserPreferences {
     showFingerings: true,
     metronomeEnabled: false,
     iosTopBarMode: 'auto',
+    pianoTuning: getDefaultPianoTuning(),
   };
 }
 

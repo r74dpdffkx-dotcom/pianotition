@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AudioWaveform,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -8,6 +9,7 @@ import {
   Mic,
   MicOff,
   Moon,
+  Pin,
   Play,
   Ruler,
   SlidersHorizontal,
@@ -40,10 +42,13 @@ interface Props {
   workGroup: WorkGroupInfo | null;
   allEntriesMap: Map<string, CatalogEntry>;
   prefs: UserPreferences;
+  isPinned: boolean;
+  onTogglePin: () => void;
   onUpdatePrefs: (next: Partial<UserPreferences>) => void;
   onBack: () => void;
   onSwitchScoreId: (id: string) => void;
   onOpenCalibration: () => void;
+  onOpenTuning: () => void;
   onProgressUpdate: (measureNum: number) => void;
 }
 
@@ -59,10 +64,13 @@ export default function ScoreReaderView({
   workGroup,
   allEntriesMap,
   prefs,
+  isPinned,
+  onTogglePin,
   onUpdatePrefs,
   onBack,
   onSwitchScoreId,
   onOpenCalibration,
+  onOpenTuning,
   onProgressUpdate,
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -300,10 +308,15 @@ export default function ScoreReaderView({
         }
       },
     });
+    eng.setTuningProfile(prefs.pianoTuning);
     return () => {
       eng.stopAll();
     };
   }, [layout]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    engineRef.current?.setTuningProfile(prefs.pianoTuning);
+  }, [prefs.pianoTuning]);
 
   useEffect(() => {
     engineRef.current?.updateLiveOptions(
@@ -671,6 +684,20 @@ export default function ScoreReaderView({
             >
               <ChevronLeft className="h-4 w-4" />
               <span className="hidden sm:inline">Catalogue</span>
+            </button>
+
+            <button
+              onClick={onTogglePin}
+              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition ${
+                isPinned
+                  ? 'border border-amber-400/45 bg-amber-500/20 text-amber-300 hover:bg-amber-500/30'
+                  : 'glass-pill text-slate-300 hover:bg-white/15 hover:text-amber-200'
+              }`}
+              title={isPinned ? 'Désépingler cette partition' : 'Épingler cette partition'}
+              aria-label={isPinned ? 'Désépingler cette partition' : 'Épingler cette partition'}
+              aria-pressed={isPinned}
+            >
+              <Pin className="h-3.5 w-3.5" fill={isPinned ? 'currentColor' : 'none'} />
             </button>
 
             {workGroup && movementIds.length >= 2 && (
@@ -1045,6 +1072,29 @@ export default function ScoreReaderView({
               className="rounded-full bg-white/8 px-3 py-1 text-[11px] text-slate-200 hover:bg-white/15"
             >
               Doigtés : {prefs.showFingerings ? 'Oui' : 'Non'}
+            </button>
+            <button
+              onClick={() => {
+                engineRef.current?.stopAll();
+                setIsMicActive(false);
+                setIsDemoActive(false);
+                setIsSynthPlaying(false);
+                setMetroArmed(false);
+                setShowMixer(false);
+                onOpenTuning();
+              }}
+              className={`flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-medium transition ${
+                prefs.pianoTuning.enabled
+                  ? 'border border-amber-400/40 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                  : 'bg-white/8 text-slate-200 hover:bg-white/15'
+              }`}
+            >
+              <AudioWaveform className="h-3 w-3" />
+              <span>
+                {prefs.pianoTuning.enabled
+                  ? `Accord : ${Math.round(prefs.pianoTuning.a4Hz)} Hz`
+                  : 'Accordage piano'}
+              </span>
             </button>
           </div>
         </div>

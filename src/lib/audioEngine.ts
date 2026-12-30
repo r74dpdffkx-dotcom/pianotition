@@ -1,4 +1,4 @@
-import type { FollowMode, HandMode, PianoScore, ScoreEvent } from '../types/score';
+import type { FollowMode, HandMode, PianoScore, PianoTuningProfile, ScoreEvent } from '../types/score';
 import { AudioDsp, FFT_SIZE, midiToFreq } from './audioDsp';
 import { computeBeatGrid, tickToWorldX, type BeatTick, type ScoreLayout } from './engraver';
 import { ScoreFollower, type FollowerSnapshot } from './scoreFollower';
@@ -91,6 +91,7 @@ export class PianoAudioEngine {
   private followMode: FollowMode = 'flow';
   private sensitivity = 1.0;
   private metronomeEnabled = false;
+  private tuningProfile: PianoTuningProfile | null = null;
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
@@ -98,7 +99,7 @@ export class PianoAudioEngine {
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AC();
-      this.dsp = new AudioDsp(this.ctx.sampleRate, FFT_SIZE);
+      this.dsp = new AudioDsp(this.ctx.sampleRate, FFT_SIZE, this.tuningProfile);
       this.dsp.setSensitivity(this.sensitivity);
       this.hopSamples = Math.max(512, Math.round(this.ctx.sampleRate * 0.025));
 
@@ -209,6 +210,13 @@ export class PianoAudioEngine {
     this.metronomeEnabled = metronomeEnabled;
     this.follower.setOptions(handMode, followMode);
     if (this.dsp) this.dsp.setSensitivity(sensitivity);
+  }
+
+  setTuningProfile(profile: PianoTuningProfile | null): void {
+    this.tuningProfile = profile ? { ...profile, points: [...profile.points] } : null;
+    if (this.dsp && !this.isDemoActive) {
+      this.dsp.setTuningProfile(this.tuningProfile);
+    }
   }
 
   setTempoBpm(newBpm: number): void {
@@ -361,6 +369,7 @@ export class PianoAudioEngine {
       this.ring.fill(0);
       this.ringWrite = 0;
       this.hopCounter = 0;
+      this.dsp?.setTuningProfile(this.tuningProfile);
       this.dsp?.reset();
       this.attachProcessor(this.micSource, false);
       this.isMicActive = true;
@@ -648,6 +657,7 @@ export class PianoAudioEngine {
     if (feedFollower && this.synthBus) {
       this.isDemoActive = true;
       this.isSynthPlaying = false;
+      this.dsp?.setTuningProfile(null);
       this.attachProcessor(this.synthBus, false);
     } else {
       this.isSynthPlaying = true;
@@ -827,6 +837,7 @@ export class PianoAudioEngine {
     this.isSynthPlaying = false;
     this.isMicActive = false;
     this.activeLayout = null;
+    this.dsp?.setTuningProfile(this.tuningProfile);
     this.teardownPlaybackBus();
 
     if (this.processor) {
