@@ -2,7 +2,7 @@
  * Canonical compact score representation shared by corpus builder, engraver, DSP follower, and client importer.
  *
  * Note tuple layout:
- *   [staff, voice, startTick, durTick, midi, step, oct, acc, flags]
+ *   [staff, voice, startTick, durTick, midi, step, oct, acc, flags, finger?]
  *   - staff: 1 (treble / RH) | 2 (bass / LH)
  *   - voice: 1..4
  *   - startTick: ticks from start of measure (divisions = 48 per quarter note)
@@ -21,6 +21,7 @@
  *       64  = fermata
  *       128 = dotted
  *       256 = doubleDotted
+ *   - finger (optional): explicit MusicXML fingering (1..5) or null
  */
 export type NoteTuple = [
   staff: 1 | 2,
@@ -32,6 +33,7 @@ export type NoteTuple = [
   oct: number,
   acc: number | null,
   flags: number,
+  finger?: number | null,
 ];
 
 /** Rest tuple: [staff, voice, startTick, durTick, flags?] */
@@ -138,6 +140,7 @@ export interface ScoreEventNoteRef {
   staff: 1 | 2;
   midi: number;
   isTiedContinuation: boolean;
+  durTick?: number;
 }
 
 export interface ScoreEvent {
@@ -186,6 +189,7 @@ export interface UserPreferences {
   handMode: HandMode;
   showMiniKeyboard: boolean;
   showDetectedNotes: boolean;
+  showFingerings: boolean;
   metronomeEnabled: boolean;
   iosTopBarMode: IosTopBarMode;
 }

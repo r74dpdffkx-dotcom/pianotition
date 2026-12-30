@@ -282,7 +282,21 @@ export function parseMusicXmlString(xmlText: string, fileName: string): PianoSco
             else if (accTxt === 'double-sharp') expAcc = 2;
             else if (accTxt === 'flat-flat') expAcc = -2;
             if (midi >= 21 && midi <= 108) {
-              md.notes.push([staff, voice, startTick, dur, midi, stIdx, octV, expAcc, flags]);
+              let finger: number | null = null;
+              const notationsEl = Array.from(ch.children).find((x) => localName(x) === 'notations');
+              const technicalEl = notationsEl
+                ? Array.from(notationsEl.children).find((x) => localName(x) === 'technical')
+                : undefined;
+              const fingTxt = technicalEl ? childText(technicalEl, 'fingering') : '';
+              if (fingTxt) {
+                const fv = parseInt(fingTxt, 10);
+                if (Number.isFinite(fv) && fv >= 1 && fv <= 5) finger = fv;
+              }
+              if (finger !== null) {
+                md.notes.push([staff, voice, startTick, dur, midi, stIdx, octV, expAcc, flags, finger]);
+              } else {
+                md.notes.push([staff, voice, startTick, dur, midi, stIdx, octV, expAcc, flags]);
+              }
               totalNotes++;
             }
           }

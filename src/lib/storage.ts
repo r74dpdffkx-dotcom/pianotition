@@ -53,6 +53,8 @@ function sanitizePreferences(raw: unknown, fallback: UserPreferences): UserPrefe
       typeof obj.showMiniKeyboard === 'boolean' ? obj.showMiniKeyboard : fallback.showMiniKeyboard,
     showDetectedNotes:
       typeof obj.showDetectedNotes === 'boolean' ? obj.showDetectedNotes : fallback.showDetectedNotes,
+    showFingerings:
+      typeof obj.showFingerings === 'boolean' ? obj.showFingerings : fallback.showFingerings,
     metronomeEnabled:
       typeof obj.metronomeEnabled === 'boolean' ? obj.metronomeEnabled : fallback.metronomeEnabled,
     iosTopBarMode: VALID_TOP_BAR.includes(obj.iosTopBarMode as IosTopBarMode)
@@ -76,6 +78,7 @@ export function getDefaultPreferences(): UserPreferences {
     handMode: 'both',
     showMiniKeyboard: false,
     showDetectedNotes: true,
+    showFingerings: true,
     metronomeEnabled: false,
     iosTopBarMode: 'auto',
   };

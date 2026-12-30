@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Hand,
   ListMusic,
   Mic,
   MicOff,
@@ -88,6 +89,7 @@ export default function ScoreReaderView({
   const [showMixer, setShowMixer] = useState(false);
   const [showTempo, setShowTempo] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
+  const [metroArmed, setMetroArmed] = useState(false);
 
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const scrollXRef = useRef(0);
@@ -97,10 +99,13 @@ export default function ScoreReaderView({
   const dragStartXRef = useRef(0);
   const dragStartScrollRef = useRef(0);
   const dragMovedRef = useRef(false);
+  const lastUiUpdateTsRef = useRef(0);
+  const lastEvIdxRef = useRef(-1);
   const stateRef = useRef({
     currEventIdx: 0,
     matchedPitches: [] as number[],
     isFollowing: false,
+    isSynthPlaying: false,
     confidence: 0,
     prefs,
     safeInsets: { top: 0, bottom: 0, left: 0, right: 0 },
@@ -243,7 +248,9 @@ export default function ScoreReaderView({
     setIsMicActive(false);
     setIsDemoActive(false);
     setIsSynthPlaying(false);
+    setMetroArmed(false);
     setMicError('');
+    lastEvIdxRef.current = 0;
     const initX = layout.events[0]?.x ?? 0;
     scrollXRef.current = initX;
     targetScrollXRef.current = initX;
@@ -265,18 +272,30 @@ export default function ScoreReaderView({
       metronomeEnabled: prefs.metronomeEnabled,
       onUpdate: (u) => {
         const s = u.snapshot;
-        setCurrEventIdx(s.eventIdx);
-        setMatchedPitches(s.matchedPitches);
-        setTopPitches(u.topPitches);
-        setRmsLevel(Math.min(1, u.rms * 7.5));
-        setConfidence(s.confidence);
-        setEffectiveBpm(s.effectiveBpm);
-        setIsMicActive(u.isMicActive);
-        setIsDemoActive(u.isDemoActive);
-        setIsSynthPlaying(u.isSynthPlaying);
-        onProgressUpdate(s.measureNum);
+        const now = performance.now();
+        const evChanged = s.eventIdx !== lastEvIdxRef.current;
+        const stateChanged =
+          u.isMicActive !== stateRef.current.isFollowing ||
+          u.isSynthPlaying !== stateRef.current.isSynthPlaying;
 
-        if (!isDraggingRef.current && layout.events[s.eventIdx]) {
+        if (evChanged || stateChanged || now - lastUiUpdateTsRef.current >= 66) {
+          lastUiUpdateTsRef.current = now;
+          setRmsLevel(Math.min(1, u.rms * 7.5));
+          setTopPitches(u.topPitches);
+          setConfidence(s.confidence);
+          setEffectiveBpm(s.effectiveBpm);
+          setIsMicActive(u.isMicActive);
+          setIsDemoActive(u.isDemoActive);
+          setIsSynthPlaying(u.isSynthPlaying);
+          if (evChanged || !u.isSynthPlaying) {
+            lastEvIdxRef.current = s.eventIdx;
+            setCurrEventIdx(s.eventIdx);
+            setMatchedPitches(s.matchedPitches);
+            onProgressUpdate(s.measureNum);
+          }
+        }
+
+        if (!isDraggingRef.current && !u.isSynthPlaying && layout.events[s.eventIdx]) {
           targetScrollXRef.current = layout.events[s.eventIdx].x;
         }
       },
@@ -295,11 +314,29 @@ export default function ScoreReaderView({
     );
   }, [prefs.handMode, prefs.followMode, prefs.micSensitivity, prefs.metronomeEnabled]);
 
+  // Live tempo updates during playback & standalone metronome
+  useEffect(() => {
+    engineRef.current?.setTempoBpm(tempoBpm);
+  }, [tempoBpm]);
+
+  // Standalone metronome (active only when user armed it and NOT in synth/demo playback)
+  const activeTimeSig: [number, number] = useMemo(() => {
+    const ev = layout.events[currEventIdx];
+    const m = ev ? layout.measures[ev.measureIdx] : layout.measures[0];
+    return m?.time || [4, 4];
+  }, [layout, currEventIdx]);
+
+  useEffect(() => {
+    const shouldRun = metroArmed && prefs.metronomeEnabled && !isSynthPlaying && !isDemoActive;
+    engineRef.current?.setStandaloneMetronome(shouldRun, tempoBpm, activeTimeSig);
+  }, [metroArmed, prefs.metronomeEnabled, isSynthPlaying, isDemoActive, tempoBpm, activeTimeSig]);
+
   useEffect(() => {
     stateRef.current = {
       currEventIdx,
       matchedPitches,
       isFollowing: isMicActive || isDemoActive || isSynthPlaying,
+      isSynthPlaying,
       confidence,
       prefs,
       safeInsets,
@@ -307,7 +344,7 @@ export default function ScoreReaderView({
     };
   }, [currEventIdx, matchedPitches, isMicActive, isDemoActive, isSynthPlaying, confidence, prefs, safeInsets, controlsVisible]);
 
-  // Critically damped spring 60 fps canvas loop
+  // Hardware-clock 60 fps canvas loop (continuous tickToWorldX for synth playback; critically damped spring otherwise)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -321,16 +358,43 @@ export default function ScoreReaderView({
       const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
       lastTs = ts;
 
+      const st = stateRef.current;
+      let renderEvIdx = st.currEventIdx;
+      let renderMatched = st.matchedPitches;
+
       if (!isDraggingRef.current) {
-        // Critically damped spring (omega = 7.5) for ultra-smooth page-ribbon gliding
-        const omega = 7.5;
-        const disp = scrollXRef.current - targetScrollXRef.current;
-        const acc = -omega * omega * disp - 2 * omega * scrollVelRef.current;
-        scrollVelRef.current += acc * dt;
-        scrollXRef.current += scrollVelRef.current * dt;
-        if (Math.abs(disp) < 0.25 && Math.abs(scrollVelRef.current) < 0.5) {
-          scrollXRef.current = targetScrollXRef.current;
-          scrollVelRef.current = 0;
+        if (st.isSynthPlaying && engineRef.current) {
+          const cur = engineRef.current.getPlaybackCursor(layout);
+          if (cur.active) {
+            const diff = cur.scrollX - scrollXRef.current;
+            if (Math.abs(diff) > 36) {
+              scrollXRef.current += diff * Math.min(1, dt * 18);
+            } else {
+              scrollXRef.current = cur.scrollX;
+            }
+            targetScrollXRef.current = cur.scrollX;
+            scrollVelRef.current = 0;
+            renderEvIdx = cur.eventIdx;
+            renderMatched = cur.activePitches;
+
+            if (cur.eventIdx !== lastEvIdxRef.current) {
+              lastEvIdxRef.current = cur.eventIdx;
+              setCurrEventIdx(cur.eventIdx);
+              setMatchedPitches(cur.activePitches);
+              onProgressUpdate(cur.measureNum);
+            }
+          }
+        } else {
+          // Critically damped spring (omega = 7.5) for ultra-smooth mic/scrub gliding
+          const omega = 7.5;
+          const disp = scrollXRef.current - targetScrollXRef.current;
+          const acc = -omega * omega * disp - 2 * omega * scrollVelRef.current;
+          scrollVelRef.current += acc * dt;
+          scrollXRef.current += scrollVelRef.current * dt;
+          if (Math.abs(disp) < 0.25 && Math.abs(scrollVelRef.current) < 0.5) {
+            scrollXRef.current = targetScrollXRef.current;
+            scrollVelRef.current = 0;
+          }
         }
       }
 
@@ -343,7 +407,6 @@ export default function ScoreReaderView({
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      const st = stateRef.current;
       const compactLand = canvasSize.height <= 480 && canvasSize.width > canvasSize.height;
       renderScoreCanvas(ctx, score, layout, {
         theme: st.prefs.theme,
@@ -351,11 +414,12 @@ export default function ScoreReaderView({
         width: canvasSize.width,
         height: canvasSize.height,
         anchorRatio: st.prefs.lookAheadAnchor,
-        currentEventIdx: st.currEventIdx,
-        matchedPitches: st.matchedPitches,
+        currentEventIdx: renderEvIdx,
+        matchedPitches: renderMatched,
         isFollowing: st.isFollowing,
         confidence: st.confidence,
         viewMode: st.prefs.viewMode,
+        showFingerings: st.prefs.showFingerings,
         topSafePx: st.controlsVisible ? st.safeInsets.top + 42 : st.safeInsets.top + 8,
         bottomSafePx: st.controlsVisible
           ? st.safeInsets.bottom + (compactLand ? 58 : 116)
@@ -369,7 +433,7 @@ export default function ScoreReaderView({
 
     rafId = requestAnimationFrame(frame);
     return () => cancelAnimationFrame(rafId);
-  }, [score, layout, canvasSize, fontLoaded]);
+  }, [score, layout, canvasSize, fontLoaded]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Pointer scrubbing + tap-to-jump
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -409,17 +473,27 @@ export default function ScoreReaderView({
       const worldX = localX - anchorX + scrollXRef.current;
       const nearest = findNearestEventAtX(layout, worldX);
       if (Math.abs((layout.events[nearest]?.x ?? 0) - worldX) < 70) {
+        lastEvIdxRef.current = nearest;
         setCurrEventIdx(nearest);
         targetScrollXRef.current = layout.events[nearest].x;
-        engineRef.current?.jumpTo(nearest);
+        if (isSynthPlaying || isDemoActive) {
+          engineRef.current?.seekPlayback(nearest, layout);
+        } else {
+          engineRef.current?.jumpTo(nearest);
+        }
       } else {
         setControlsVisible((v) => !v);
       }
     } else {
       // Update event cursor to match scrubbed position
       const nearest = findNearestEventAtX(layout, scrollXRef.current);
+      lastEvIdxRef.current = nearest;
       setCurrEventIdx(nearest);
-      engineRef.current?.jumpTo(nearest);
+      if (isSynthPlaying || isDemoActive) {
+        engineRef.current?.seekPlayback(nearest, layout);
+      } else {
+        engineRef.current?.jumpTo(nearest);
+      }
     }
   };
 
@@ -429,6 +503,7 @@ export default function ScoreReaderView({
     if (isMicActive) {
       engineRef.current?.stopAll();
       setIsMicActive(false);
+      setMetroArmed(false);
       return;
     }
     const res = await engineRef.current?.startMicrophone();
@@ -436,6 +511,7 @@ export default function ScoreReaderView({
       setIsMicActive(true);
       setIsDemoActive(false);
       setIsSynthPlaying(false);
+      if (prefs.metronomeEnabled) setMetroArmed(true);
     } else {
       setMicError(res?.error || 'Impossible d’activer le microphone.');
     }
@@ -446,10 +522,12 @@ export default function ScoreReaderView({
     if (isDemoActive) {
       engineRef.current?.stopAll();
       setIsDemoActive(false);
+      setMetroArmed(false);
       return;
     }
     setShowMixer(false);
-    engineRef.current?.startPlayback(currEventIdx, score, tempoBpm, true);
+    setMetroArmed(false);
+    engineRef.current?.startPlayback(currEventIdx, score, layout, tempoBpm, true);
     setIsDemoActive(true);
     setIsMicActive(false);
     setIsSynthPlaying(false);
@@ -460,10 +538,12 @@ export default function ScoreReaderView({
     if (isSynthPlaying) {
       engineRef.current?.stopAll();
       setIsSynthPlaying(false);
+      setMetroArmed(false);
       return;
     }
     setShowMixer(false);
-    engineRef.current?.startPlayback(currEventIdx, score, tempoBpm, false);
+    setMetroArmed(false);
+    engineRef.current?.startPlayback(currEventIdx, score, layout, tempoBpm, false);
     setIsSynthPlaying(true);
     setIsDemoActive(false);
     setIsMicActive(false);
@@ -474,6 +554,8 @@ export default function ScoreReaderView({
     setIsMicActive(false);
     setIsDemoActive(false);
     setIsSynthPlaying(false);
+    setMetroArmed(false);
+    lastEvIdxRef.current = 0;
     setCurrEventIdx(0);
     setMatchedPitches([]);
     const startX = layout.events[0]?.x ?? 0;
@@ -633,6 +715,18 @@ export default function ScoreReaderView({
 
           <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
             <button
+              onClick={() => onUpdatePrefs({ showFingerings: !prefs.showFingerings })}
+              className={`flex items-center gap-1 rounded-full px-2.5 py-1.5 text-[11px] font-medium transition ${
+                prefs.showFingerings ? 'cobalt-pill' : 'glass-pill text-slate-300 hover:bg-white/15'
+              }`}
+              title={prefs.showFingerings ? 'Masquer les doigtés' : 'Afficher les doigtés'}
+              aria-pressed={prefs.showFingerings}
+            >
+              <Hand className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Doigtés</span>
+            </button>
+
+            <button
               onClick={onOpenCalibration}
               className="glass-pill flex items-center gap-1 rounded-full px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition hover:bg-white/15"
               title="Calibrage taille réelle A4"
@@ -763,40 +857,59 @@ export default function ScoreReaderView({
       </div>
 
       {/* Optional compact live mini keyboard */}
-      {prefs.showMiniKeyboard && (
-        <div
-          className="pointer-events-none absolute left-1/2 z-20 flex h-9 max-w-[96vw] -translate-x-1/2 items-stretch gap-px overflow-hidden rounded-lg border border-white/15 bg-black/70 p-1 backdrop-blur-md"
-          style={{
-            bottom: isCompactLandscape
-              ? 'calc(var(--safe-bottom) + 64px)'
-              : 'calc(var(--safe-bottom) + 124px)',
-          }}
-        >
-          {Array.from({ length: 36 }).map((_, idx) => {
-            const midi = 48 + idx;
-            const pc = midi % 12;
-            const isBlack = [1, 3, 6, 8, 10].includes(pc);
-            const expected = currEv?.attackPitches.includes(midi);
-            const matched = matchedPitches.includes(midi);
-            return (
-              <div
-                key={midi}
-                className={`rounded-sm transition-colors ${
-                  isBlack ? 'h-5 w-1.5 -mx-0.5 z-10' : 'h-full w-2.5'
-                } ${
-                  matched
-                    ? 'bg-emerald-400'
-                    : expected
-                    ? 'bg-[#5B7CFF]'
-                    : isBlack
-                    ? 'bg-slate-900'
-                    : 'bg-slate-100'
-                }`}
-              />
-            );
-          })}
-        </div>
-      )}
+      {prefs.showMiniKeyboard && (() => {
+        const fingerByMidi = new Map<number, number>();
+        if (prefs.showFingerings && currEv) {
+          for (const ref of currEv.noteRefs) {
+            if (ref.isTiedContinuation) continue;
+            if (prefs.handMode === 'rh' && ref.staff !== 1) continue;
+            if (prefs.handMode === 'lh' && ref.staff !== 2) continue;
+            const rn = layout.measures[ref.measureIdx]?.notes[ref.noteIdx];
+            if (rn?.finger !== null && rn?.finger !== undefined) {
+              fingerByMidi.set(ref.midi, rn.finger);
+            }
+          }
+        }
+        return (
+          <div
+            className="pointer-events-none absolute left-1/2 z-20 flex h-10 max-w-[96vw] -translate-x-1/2 items-stretch gap-px overflow-hidden rounded-lg border border-white/15 bg-black/70 p-1 backdrop-blur-md"
+            style={{
+              bottom: isCompactLandscape
+                ? 'calc(var(--safe-bottom) + 64px)'
+                : 'calc(var(--safe-bottom) + 124px)',
+            }}
+          >
+            {Array.from({ length: 36 }).map((_, idx) => {
+              const midi = 48 + idx;
+              const pc = midi % 12;
+              const isBlack = [1, 3, 6, 8, 10].includes(pc);
+              const expected = currEv?.attackPitches.includes(midi);
+              const matched = matchedPitches.includes(midi);
+              const finger = expected || matched ? fingerByMidi.get(midi) : undefined;
+              return (
+                <div
+                  key={midi}
+                  className={`flex items-end justify-center rounded-sm pb-0.5 transition-colors ${
+                    isBlack ? 'h-5 w-2 -mx-1 z-10' : 'h-full w-3'
+                  } ${
+                    matched
+                      ? 'bg-emerald-400 text-slate-950'
+                      : expected
+                      ? 'bg-[#5B7CFF] text-white'
+                      : isBlack
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-900'
+                  }`}
+                >
+                  {finger !== undefined && (
+                    <span className="font-serif text-[8px] font-bold leading-none">{finger}</span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        );
+      })()}
 
       {/* Mixer / Follow settings popover */}
       {showMixer && (
@@ -927,6 +1040,12 @@ export default function ScoreReaderView({
             >
               Notes détectées : {prefs.showDetectedNotes ? 'Oui' : 'Non'}
             </button>
+            <button
+              onClick={() => onUpdatePrefs({ showFingerings: !prefs.showFingerings })}
+              className="rounded-full bg-white/8 px-3 py-1 text-[11px] text-slate-200 hover:bg-white/15"
+            >
+              Doigtés : {prefs.showFingerings ? 'Oui' : 'Non'}
+            </button>
           </div>
         </div>
       )}
@@ -970,7 +1089,11 @@ export default function ScoreReaderView({
             </button>
           </div>
           <button
-            onClick={() => onUpdatePrefs({ metronomeEnabled: !prefs.metronomeEnabled })}
+            onClick={() => {
+              const next = !prefs.metronomeEnabled;
+              onUpdatePrefs({ metronomeEnabled: next });
+              setMetroArmed(next);
+            }}
             className={`w-full rounded-xl py-2 font-medium transition ${
               prefs.metronomeEnabled ? 'bg-[#4F6EF7] text-white' : 'bg-white/8 text-slate-300'
             }`}
@@ -1037,11 +1160,16 @@ export default function ScoreReaderView({
                   value={currEventIdx}
                   onChange={(e) => {
                     const idx = Number(e.target.value);
+                    lastEvIdxRef.current = idx;
                     setCurrEventIdx(idx);
                     if (layout.events[idx]) {
                       targetScrollXRef.current = layout.events[idx].x;
                     }
-                    engineRef.current?.jumpTo(idx);
+                    if (isSynthPlaying || isDemoActive) {
+                      engineRef.current?.seekPlayback(idx, layout);
+                    } else {
+                      engineRef.current?.jumpTo(idx);
+                    }
                   }}
                   style={{
                     background: `linear-gradient(to right, #5B7CFF ${progressPct}%, rgba(255,255,255,0.14) ${progressPct}%)`,
@@ -1120,11 +1248,16 @@ export default function ScoreReaderView({
                     value={currEventIdx}
                     onChange={(e) => {
                       const idx = Number(e.target.value);
+                      lastEvIdxRef.current = idx;
                       setCurrEventIdx(idx);
                       if (layout.events[idx]) {
                         targetScrollXRef.current = layout.events[idx].x;
                       }
-                      engineRef.current?.jumpTo(idx);
+                      if (isSynthPlaying || isDemoActive) {
+                        engineRef.current?.seekPlayback(idx, layout);
+                      } else {
+                        engineRef.current?.jumpTo(idx);
+                      }
                     }}
                     style={{
                       background: `linear-gradient(to right, #5B7CFF ${progressPct}%, rgba(255,255,255,0.14) ${progressPct}%)`,

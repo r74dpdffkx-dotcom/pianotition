@@ -1,7 +1,9 @@
+import { runEngraverAndFingeringTests } from './engraver-and-fingering.test.mjs';
 import { runParsersAndA4Tests } from './parsers-and-a4.test.mjs';
 import { runScoreFollowerTests } from './score-follower.test.mjs';
 
 await runParsersAndA4Tests();
+await runEngraverAndFingeringTests();
 const res = await runScoreFollowerTests();
 console.table(res.summaryRows);
 if (!res.allPass) {
