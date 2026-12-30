@@ -1,0 +1,12 @@
+# Ignore all hidden dotfiles/dirs in $HOME by default, then allowlist repo dotfiles
+/.*
+!/.gitignore
+!/.gcloudignore
+!/.github
+!/.github/**
+
+node_modules/
+dist/
+upload/
+/tmp/
+*.log
