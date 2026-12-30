@@ -1,5 +1,5 @@
-const CACHE_STATIC = 'partitura-static-v3';
-const CACHE_DATA = 'partitura-data-v2';
+const CACHE_STATIC = 'pianotition-static-v1';
+const CACHE_DATA = 'pianotition-data-v1';
 
 const scopeUrl = self.registration.scope;
 const resolveScope = (rel) => new URL(rel, scopeUrl).toString();

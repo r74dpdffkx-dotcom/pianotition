@@ -223,7 +223,7 @@ if (fs.existsSync(DIST_DIR)) {
   });
 } else {
   app.get('/', (_req, res) => {
-    res.type('text/plain').send('Partitura build manquant. Exécutez bun run build.');
+    res.type('text/plain').send('Pianotition build manquant. Exécutez bun run build.');
   });
 }
 
@@ -237,7 +237,7 @@ app.use((err, _req, res, _next) => {
 
 await initDataStore();
 const server = app.listen(PORT, HOST, () => {
-  console.log(`Partitura server ready (${scoresCount} scores) at http://localhost:${PORT}`);
+  console.log(`Pianotition server ready (${scoresCount} scores) at http://localhost:${PORT}`);
 });
 
 async function shutdown() {

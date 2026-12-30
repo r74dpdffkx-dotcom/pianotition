@@ -72,7 +72,7 @@ export default function InstallModal({ canPromptInstall, onTriggerInstall, onClo
                 3
               </div>
               <p className="text-xs leading-relaxed">
-                Lancez <strong className="text-white">Partitura</strong> depuis votre écran d’accueil, tournez l’iPhone{' '}
+                Lancez <strong className="text-white">Pianotition</strong> depuis votre écran d’accueil, tournez l’iPhone{' '}
                 <strong className="text-white">à l’horizontale</strong> et activez le micro pour le défilement automatique A4 !
               </p>
             </div>

@@ -10,13 +10,13 @@ import type {
 } from '../types/score';
 import { detectDeviceProfile } from './a4Calibration';
 
-const DB_NAME = 'partitura_db';
+const DB_NAME = 'pianotition_db';
 const DB_VERSION = 1;
 const STORE_USER_SCORES = 'user_scores';
 const STORE_FAVORITES = 'user_favorites';
 const STORE_PREFS = 'user_preferences';
 const PREFS_KEY = 'default';
-const LS_PREFS_KEY = 'partitura_prefs_v1';
+const LS_PREFS_KEY = 'pianotition_prefs_v1';
 
 const VALID_THEMES: ReaderTheme[] = ['night', 'ivory'];
 const VALID_VIEWS: ViewMode[] = ['ribbon', 'page'];

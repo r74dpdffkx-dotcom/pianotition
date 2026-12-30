@@ -260,7 +260,7 @@ export default function LibraryView({
               <Music2 className="h-5 w-5 text-white" />
             </div>
             <div>
-              <h1 className="text-lg font-bold tracking-tight text-white">Partitura</h1>
+              <h1 className="text-lg font-bold tracking-tight text-white">Pianotition</h1>
               <p className="text-[11px] text-slate-400">
                 {loading
                   ? 'Chargement de la bibliothèque…'

@@ -1,6 +1,11 @@
-# Partitura — Partitions de piano à défilement automatique (A4 réel)
+# Pianotition — Partitions de piano à défilement automatique (A4 réel)
 
 Application web installable (PWA) dédiée à la lecture et à l'apprentissage du piano sur **iPhone en mode paysage**, avec **affichage à l'échelle physique A4 réelle**, **écoute polyphonique en temps réel** et **défilement automatique avec notes d'avance visibles**.
+
+## Application en ligne & installation sur iPhone
+
+- **Application HTTPS (GitHub Pages)** : https://r74dpdffkx-dotcom.github.io/pianotition/
+- **Installation sur iPhone** : ouvrez l'adresse dans **Safari**, touchez **Partager** → **Sur l'écran d'accueil** → **Ajouter**, puis tournez l'iPhone à l'horizontale. La marge de protection haute de `6 mm` (`42 px`) s'active automatiquement.
 
 ## Fonctionnalités principales
 

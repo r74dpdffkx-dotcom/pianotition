@@ -1,6 +1,6 @@
 {
-  "name": "Partitura — Piano A4",
-  "short_name": "Partitura",
+  "name": "Pianotition — Piano A4",
+  "short_name": "Pianotition",
   "description": "Partitions de piano à l'échelle A4 réelle avec écoute en temps réel et défilement automatique.",
   "lang": "fr",
   "start_url": "./",

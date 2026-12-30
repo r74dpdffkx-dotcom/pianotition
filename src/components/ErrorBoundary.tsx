@@ -16,7 +16,7 @@ export default class ErrorBoundary extends Component<Props, State> {
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
-    console.error('Partitura UI error:', error, info.componentStack);
+    console.error('Pianotition UI error:', error, info.componentStack);
   }
 
   render() {
@@ -38,7 +38,7 @@ export default class ErrorBoundary extends Component<Props, State> {
               onClick={() => window.location.reload()}
               className="cobalt-pill rounded-full px-5 py-2.5 text-sm font-semibold transition hover:brightness-110"
             >
-              Recharger Partitura
+              Recharger Pianotition
             </button>
           </div>
         </div>
