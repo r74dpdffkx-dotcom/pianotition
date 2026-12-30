@@ -1,4 +1,4 @@
-const CACHE_STATIC = 'pianotition-static-v3';
+const CACHE_STATIC = 'pianotition-static-v4';
 const CACHE_DATA = 'pianotition-data-v1';
 
 const scopeUrl = self.registration.scope;

@@ -1,4 +1,5 @@
 import { runEngraverAndFingeringTests } from './engraver-and-fingering.test.mjs';
+import { runMissedMeasureTests } from './missed-measure.test.mjs';
 import { runParsersAndA4Tests } from './parsers-and-a4.test.mjs';
 import { runScoreFollowerTests } from './score-follower.test.mjs';
 import { runTuningTests } from './tuning-and-pins.test.mjs';
@@ -6,6 +7,7 @@ import { runTuningTests } from './tuning-and-pins.test.mjs';
 await runParsersAndA4Tests();
 await runEngraverAndFingeringTests();
 await runTuningTests();
+await runMissedMeasureTests();
 const res = await runScoreFollowerTests();
 console.table(res.summaryRows);
 if (!res.allPass) {
