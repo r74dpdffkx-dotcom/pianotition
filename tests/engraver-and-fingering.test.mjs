@@ -4,6 +4,8 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import {
   computeBeatGrid,
+  computePageFraming,
+  computeRibbonFraming,
   computeScoreLayout,
   getAccidentalBoxSp,
   getRestBoxSp,
@@ -487,6 +489,98 @@ export async function runEngraverAndFingeringTests() {
     assertLayoutNoOverlaps(sc, label);
     console.log(`  [Corpus: ${label.padEnd(20)}] 0 overlaps | fingerings OK | ${fMs.toFixed(1)} ms`);
   }
+
+  // 5. Framing / Zero-Occlusion Geometry Tests (Ribbon & Page modes across 5 viewports)
+  const viewports = [
+    { name: 'iPhone 15 landscape', width: 844, height: 390, topSafePx: 54, bottomSafePx: 68 },
+    { name: 'iPhone 15 PWA landscape', width: 844, height: 390, topSafePx: 92, bottomSafePx: 68 },
+    { name: 'iPhone SE landscape', width: 667, height: 375, topSafePx: 54, bottomSafePx: 68 },
+    { name: 'iPhone 15 portrait', width: 390, height: 844, topSafePx: 100, bottomSafePx: 132 },
+    { name: 'Desktop 720p', width: 1280, height: 720, topSafePx: 90, bottomSafePx: 132 },
+  ];
+
+  const extremeScore = mkScore('extreme-framing', [
+    {
+      n: 1,
+      key: 0,
+      time: [4, 4],
+      clefs: ['G2', 'F4'],
+      notes: [
+        mkNote(1, 1, 0, 48, 79, 0, null, null, 1), // G5
+        mkNote(1, 1, 0, 48, 84, 0, null, null, 3), // C6
+        mkNote(1, 1, 0, 48, 91, 0, null, null, 5), // G6
+        mkNote(2, 1, 0, 48, 28, 0, null, null, 5), // E1
+        mkNote(2, 1, 0, 48, 35, 0, null, null, 3), // B1
+        mkNote(2, 1, 0, 48, 40, 0, null, null, 1), // E2
+      ],
+      rests: [[1, 1, 48, 144], [2, 1, 48, 144]],
+    },
+    {
+      n: 2,
+      key: 0,
+      time: [4, 4],
+      clefs: ['G2', 'F4'],
+      notes: [
+        mkNote(1, 1, 0, 48, 60, 0, null, null, 1),
+        mkNote(2, 1, 0, 48, 48, 0, null, null, 5),
+      ],
+      rests: [[1, 1, 48, 144], [2, 1, 48, 144]],
+    },
+  ]);
+
+  const framingTargets = [{ label: 'Extreme E1..G6', score: extremeScore }];
+  const moonlight = cat.scores.find(
+    (s) => /beethoven/i.test(s.composer) && /27.*2|moonlight|clair de lune/i.test(`${s.title} ${s.catalogNum}`) && /presto|3/i.test(`${s.title} ${s.movementTitle || ''}`)
+  );
+  if (moonlight) framingTargets.push({ label: 'Moonlight mvt 3', score: loadScoreFromPack(moonlight.id, idxMap, packsDir, shardFds) });
+  const maple = cat.scores.find((s) => /joplin/i.test(s.composer) && /maple/i.test(s.title));
+  if (maple) framingTargets.push({ label: 'Maple Leaf Rag', score: loadScoreFromPack(maple.id, idxMap, packsDir, shardFds) });
+
+  const iphoneSp = 1.75 * (460 / 3 / 25.4);
+  for (const { label, score: fScore } of framingTargets) {
+    const fLayout = computeScoreLayout(fScore, iphoneSp);
+    for (const vp of viewports) {
+      const baseOpts = {
+        theme: 'ivory',
+        scrollX: fLayout.events[0]?.x ?? 0,
+        width: vp.width,
+        height: vp.height,
+        anchorRatio: 0.24,
+        currentEventIdx: 0,
+        matchedPitches: [],
+        isFollowing: true,
+        confidence: 0.9,
+        viewMode: 'ribbon',
+        showFingerings: true,
+        topSafePx: vp.topSafePx,
+        bottomSafePx: vp.bottomSafePx,
+      };
+      const rf = computeRibbonFraming(fLayout, baseOpts);
+      assert.ok(rf.fitScale >= 0.55 && rf.fitScale <= 1.0, `[${label} @ ${vp.name}] invalid ribbon fitScale=${rf.fitScale}`);
+      assert.ok(
+        rf.screenTopY >= vp.topSafePx - 0.5,
+        `[${label} @ ${vp.name}] ribbon top ${rf.screenTopY.toFixed(1)} < topSafePx ${vp.topSafePx}`
+      );
+      assert.ok(
+        rf.screenBottomY <= vp.height - vp.bottomSafePx + 0.5,
+        `[${label} @ ${vp.name}] ribbon bottom ${rf.screenBottomY.toFixed(1)} > bandBot ${vp.height - vp.bottomSafePx}`
+      );
+
+      const pf = computePageFraming(fLayout, { ...baseOpts, viewMode: 'page' });
+      assert.ok(pf.visibleSystems.length >= 1, `[${label} @ ${vp.name}] page framing produced 0 systems`);
+      for (const sys of pf.visibleSystems) {
+        assert.ok(
+          sys.screenTopY >= vp.topSafePx - 0.5,
+          `[${label} @ ${vp.name}] page sys ${sys.sysIdx} top ${sys.screenTopY.toFixed(1)} < topSafePx ${vp.topSafePx}`
+        );
+        assert.ok(
+          sys.screenBottomY <= vp.height - vp.bottomSafePx + 0.5,
+          `[${label} @ ${vp.name}] page sys ${sys.sysIdx} bottom ${sys.screenBottomY.toFixed(1)} > bandBot ${vp.height - vp.bottomSafePx}`
+        );
+      }
+    }
+  }
+  console.log(`  [Zero-occlusion framing] ${framingTargets.length} scores × ${viewports.length} viewports (Ribbon & Page) OK`);
 
   for (const fd of shardFds.values()) fs.closeSync(fd);
 }

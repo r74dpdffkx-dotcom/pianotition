@@ -30,6 +30,14 @@ interface CompiledEvent {
   minDurSec: number;
 }
 
+interface RecoveryChain {
+  lastIdx: number;
+  hits: number;
+  lastTs: number;
+  avgEm: number;
+  dir: 'fwd' | 'back';
+}
+
 const LOG_EPS = -18;
 
 function logSumExp(arr: Float64Array, start: number, end: number): number {
@@ -53,8 +61,9 @@ function logSumExp(arr: Float64Array, start: number, end: number): number {
  *    so ringing strings under the pedal never penalize moving forward.
  *  - Positive onset flux weighting: new hammer strikes dominate state transitions.
  *  - Strict silence gate: freezes state transitions completely when player pauses.
- *  - Missed-note & missed-measure resilience: scans ahead into the next 1–2 measures in BOTH
- *    flow and wait modes so the cursor never deadlocks on a quiet/unheard measure.
+ *  - Missed-note, missed-measure & mistake-backtrack resilience: multi-chain sequential forward
+ *    confirmation prevents spurious single-chord skips, while immediate/sequential backward recovery
+ *    returns cleanly when the player corrects a mistake or restarts a measure.
  *  - Adaptive tempo tracker (0.35x .. 2.5x nominal BPM) + local hysteresis against cursor jitter.
  */
 export class ScoreFollower {
@@ -76,12 +85,14 @@ export class ScoreFollower {
   private lastConfidence = 0;
   private recentMatchedPitches: number[] = [];
   private prevRms = 0;
-  private stuckAttacks = 0;
+  private prevOnsetFlux = 0;
   private silenceSec = 0;
   private resumeBoostSec = 0;
-  private aheadCandIdx = -1;
-  private aheadCandHits = 0;
-  private lastAheadAttackTs = 0;
+  private recoveryChains: RecoveryChain[] = [];
+  private recentMismatchCount = 0;
+  private lastMismatchTs = -10;
+  private lastMoveTs = -10;
+  private lastMoveFromIdx = -1;
   private elapsedSec = 0;
 
   load(events: ScoreEvent[], nominalBpm: number, handMode: HandMode = 'both', followMode: FollowMode = 'flow'): void {
@@ -180,10 +191,9 @@ export class ScoreFollower {
   }
 
   private clearRecoveryState(): void {
-    this.stuckAttacks = 0;
-    this.aheadCandIdx = -1;
-    this.aheadCandHits = 0;
-    this.lastAheadAttackTs = 0;
+    this.recoveryChains = [];
+    this.recentMismatchCount = 0;
+    this.lastMismatchTs = -10;
   }
 
   reset(startEventIdx = 0): void {
@@ -194,8 +204,11 @@ export class ScoreFollower {
     this.refractorySec = 0;
     this.lastConfidence = 0;
     this.prevRms = 0;
+    this.prevOnsetFlux = 0;
     this.silenceSec = 0;
     this.resumeBoostSec = 0;
+    this.lastMoveTs = -10;
+    this.lastMoveFromIdx = -1;
     this.elapsedSec = 0;
     this.clearRecoveryState();
     this.pedalMemory.fill(0);
@@ -211,6 +224,8 @@ export class ScoreFollower {
     const N = this.compiled.length;
     if (N === 0) return;
     const clamped = Math.max(0, Math.min(N - 1, eventIdx));
+    this.lastMoveFromIdx = this.currIdx;
+    this.lastMoveTs = this.elapsedSec;
     this.currIdx = clamped;
     this.timeInCurr = 0;
     this.refractorySec = 0;
@@ -340,6 +355,383 @@ export class ScoreFollower {
     return hits / c.attackKeys.length;
   }
 
+  private getMeasureStartForEvent(idx: number, measureOffset = 0): number {
+    const N = this.compiled.length;
+    if (N === 0 || idx < 0 || idx >= N) return -1;
+    const targetM = this.compiled[idx].measureIdx + measureOffset;
+    if (targetM < 0) return -1;
+    const hit = this.measureStartIdx.get(targetM);
+    if (hit !== undefined) return hit;
+    for (let i = 0; i < N; i++) {
+      if (this.compiled[i].measureIdx >= targetM) return i;
+    }
+    return -1;
+  }
+
+  private getBackScanStart(currIdx: number, maxSpan = 32): number {
+    if (currIdx <= 0) return 0;
+    const spanCap = Math.max(0, currIdx - maxSpan);
+    const currM = this.compiled[currIdx].measureIdx;
+    const targetM = Math.max(0, currM - 2);
+    const mStart = this.measureStartIdx.get(targetM);
+    if (mStart !== undefined && mStart < currIdx) {
+      return Math.max(spanCap, mStart);
+    }
+    return spanCap;
+  }
+
+  private samePitchSet(a: CompiledEvent, b: CompiledEvent): boolean {
+    if (a.attackKeys.length !== b.attackKeys.length) return false;
+    for (let i = 0; i < a.attackKeys.length; i++) {
+      if (!b.attackMask[a.attackKeys[i]]) return false;
+    }
+    return true;
+  }
+
+  private tryRecovery(
+    frame: DspFrame,
+    currEm: number,
+    next1Em: number,
+    next2Em: number,
+    scaledExpDur: number,
+    hasAnyOnset: boolean,
+    rmsRising: boolean,
+    maxRecoveryOnset: number,
+    maxOnsetForEvent: (c: CompiledEvent) => number,
+    isWaitMode: boolean
+  ): { jumped: boolean; matchedIdx: number; ratio: number } {
+    const N = this.compiled.length;
+
+    // Expire stale recovery chains and mismatch history
+    this.recoveryChains = this.recoveryChains.filter((ch) => this.elapsedSec - ch.lastTs <= 2.4);
+    if (this.elapsedSec - this.lastMismatchTs > 2.8) {
+      this.recentMismatchCount = 0;
+    }
+
+    // Ringing sustain tail of current note must not mask a strong fresh backtrack/mistake strike
+    const currOnset = maxOnsetForEvent(this.compiled[this.currIdx]);
+    const currIsRingingTail = currOnset < 0.08 && frame.onsetFlux >= 0.40;
+    const effCurrEm = currIsRingingTail ? Math.min(currEm, 2.8) : currEm;
+
+    // Snapshot BEFORE updating mismatch counter so a single stray wrong chord never triggers instant backtrack on itself
+    const hadPriorMismatch = this.recentMismatchCount >= 1;
+    if (
+      (hasAnyOnset || rmsRising) &&
+      effCurrEm < 3.0 &&
+      next1Em < 3.2 &&
+      this.elapsedSec - this.lastMismatchTs >= 0.16
+    ) {
+      this.recentMismatchCount = Math.min(8, this.recentMismatchCount + 1);
+      this.lastMismatchTs = this.elapsedSec;
+    }
+
+    const nextM1 = this.getNextMeasureStart(this.currIdx, 1);
+    const currMStart = this.getMeasureStartForEvent(this.currIdx, 0);
+    const prevMStart = this.getMeasureStartForEvent(this.currIdx, -1);
+    const backMaxIdx = isWaitMode ? this.currIdx - 2 : this.currIdx - 1;
+    const fwdScanEnd = this.getAheadScanEnd(this.currIdx, 36);
+
+    // Phase 2 FIRST: Extend existing sequential chains ('fwd' and 'back') — already-seeded 2-note chains
+    // MUST confirm before a 1-note spectral neighbor inside immSet can hijack them!
+    if (
+      effCurrEm < 3.6 &&
+      (isWaitMode || next1Em < 4.2) &&
+      (hasAnyOnset || rmsRising || maxRecoveryOnset >= 0.16)
+    ) {
+      for (const ch of this.recoveryChains) {
+        let bestStepJ = -1;
+        let bestStepEm = -Infinity;
+        for (let step = 1; step <= 2; step++) {
+          const j = ch.lastIdx + step;
+          if (ch.dir === 'fwd') {
+            if (j <= this.currIdx || j > fwdScanEnd) continue;
+          } else {
+            if (j < 0 || j > backMaxIdx) continue;
+          }
+          const cj = this.compiled[j];
+          if (cj.attackKeys.length === 0) continue;
+
+          // Prevent double-counting two 25 ms frames of the same single hammer strike
+          const sameP = this.samePitchSet(this.compiled[ch.lastIdx], cj);
+          const expStep = this.compiled[ch.lastIdx].expectedSec / this.tempoFactor;
+          const minGap = sameP
+            ? Math.max(0.11, Math.min(0.28, expStep * 0.45))
+            : Math.max(0.065, Math.min(0.20, expStep * 0.30));
+          if (this.elapsedSec - ch.lastTs < minGap) continue;
+          if (
+            sameP &&
+            !(
+              frame.onsetFlux > this.prevOnsetFlux * 1.12 ||
+              rmsRising ||
+              maxOnsetForEvent(cj) >= 0.32
+            )
+          ) {
+            continue;
+          }
+
+          const on = maxOnsetForEvent(cj);
+          if (on < 0.15) continue;
+          const mr = this.matchRatio(cj, frame);
+          if (mr < 0.72) continue;
+          const em = this.emissionScore(cj, frame, false);
+          if (em < 4.0 || em <= Math.max(effCurrEm + 1.0, currEm + 0.6)) continue;
+          if (ch.dir === 'fwd' && !isWaitMode && j > this.currIdx + 1 && em <= next1Em + 0.55) {
+            continue;
+          }
+          if (ch.dir === 'back' && em <= next1Em + 0.8) {
+            continue;
+          }
+
+          if (em > bestStepEm) {
+            bestStepEm = em;
+            bestStepJ = j;
+          }
+        }
+
+        if (bestStepJ >= 0) {
+          ch.lastIdx = bestStepJ;
+          ch.hits++;
+          ch.lastTs = this.elapsedSec;
+          ch.avgEm = (ch.avgEm * (ch.hits - 1) + bestStepEm) / ch.hits;
+        }
+      }
+
+      // Check confirmed chains (hits >= 2)
+      let bestChain: RecoveryChain | null = null;
+      let bestChainScore = -Infinity;
+      for (const ch of this.recoveryChains) {
+        if (ch.hits < 2) continue;
+        if (ch.dir === 'fwd' && ch.lastIdx - this.currIdx > 3 && ch.avgEm < 4.3) continue;
+        const score =
+          ch.avgEm -
+          0.015 * Math.abs(ch.lastIdx - this.currIdx) +
+          (ch.dir === 'back' && (this.resumeBoostSec > 0 || hadPriorMismatch) ? 0.35 : 0);
+        if (score > bestChainScore) {
+          bestChainScore = score;
+          bestChain = ch;
+        }
+      }
+
+      if (bestChain) {
+        const matchedIdx = bestChain.lastIdx;
+        const mr = this.matchRatio(this.compiled[matchedIdx], frame);
+        if (bestChain.dir === 'fwd') {
+          for (let step = this.currIdx; step <= matchedIdx; step++) {
+            this.rememberPlayedPitches(this.compiled[step]);
+          }
+        } else {
+          for (let k = 0; k < NUM_KEYS; k++) this.pedalMemory[k] *= 0.45;
+          this.rememberPlayedPitches(this.compiled[matchedIdx]);
+        }
+        const target = isWaitMode ? Math.min(N - 1, matchedIdx + 1) : matchedIdx;
+        this.jumpTo(target);
+        this.refractorySec = 0.12;
+        this.resumeBoostSec = 0;
+        return { jumped: true, matchedIdx, ratio: mr };
+      }
+    }
+
+    // Phase 1: Immediate 1-note backtrack (returning to an earlier note after a mistake, brief pause, or in Wait mode)
+    if (
+      this.currIdx > 0 &&
+      backMaxIdx >= 0 &&
+      effCurrEm < 2.9 &&
+      next1Em < 3.1 &&
+      next2Em < 3.4 &&
+      (this.resumeBoostSec > 0 || hadPriorMismatch || isWaitMode) &&
+      (this.timeInCurr >= 0.16 || this.resumeBoostSec > 0 || isWaitMode) &&
+      (hasAnyOnset || rmsRising || maxRecoveryOnset >= 0.22)
+    ) {
+      const immSet = new Set<number>();
+      for (let j = Math.max(0, this.currIdx - 6); j <= backMaxIdx; j++) {
+        immSet.add(j);
+      }
+      if (currMStart >= 0 && currMStart <= backMaxIdx) immSet.add(currMStart);
+      if (prevMStart >= 0 && prevMStart <= backMaxIdx && this.currIdx - prevMStart <= 32) {
+        immSet.add(prevMStart);
+      }
+
+      let bestImmIdx = -1;
+      let bestImmRanked = -Infinity;
+      let bestImmEm = -Infinity;
+      let bestImmRatio = 0;
+
+      for (const j of immSet) {
+        const cj = this.compiled[j];
+        if (cj.attackKeys.length === 0) continue;
+        const on = maxOnsetForEvent(cj);
+        // Prevent sustain-bounce back to the note we literally just finished
+        if (
+          j === this.lastMoveFromIdx &&
+          this.elapsedSec - this.lastMoveTs < 0.24 &&
+          this.resumeBoostSec <= 0 &&
+          on < 0.34
+        ) {
+          continue;
+        }
+        if (on < 0.24) continue;
+        const mr = this.matchRatio(cj, frame);
+        if (mr < 0.85) continue;
+        const em = this.emissionScore(cj, frame, false);
+        if (em < 5.0 || em <= Math.max(effCurrEm + 1.8, currEm + 0.6) || em <= next1Em + 1.6) continue;
+
+        // Without a pause, require stronger evidence when jumping back >1 event during continuous playing
+        if (
+          !isWaitMode &&
+          this.resumeBoostSec <= 0 &&
+          this.currIdx - j > 1 &&
+          this.recentMismatchCount < 2 &&
+          !(j === currMStart && em >= 5.6 && mr >= 0.95 && on >= 0.30) &&
+          !(em >= 6.4 && mr >= 0.95 && on >= 0.34)
+        ) {
+          continue;
+        }
+
+        // Guard against forward ambiguity (wide enough to catch lagged fluent passages like Mozart)
+        let fwdAmbiguous = false;
+        const fwdLimit = Math.min(N - 1, this.currIdx + 8);
+        for (let f = this.currIdx + 1; f <= fwdLimit; f++) {
+          if (this.emissionScore(this.compiled[f], frame, false) >= em - 0.8) {
+            fwdAmbiguous = true;
+            break;
+          }
+        }
+        if (fwdAmbiguous) continue;
+
+        const ranked =
+          em -
+          0.03 * (this.currIdx - j) +
+          (j === currMStart ? 0.30 : j === prevMStart ? 0.18 : 0);
+        if (ranked > bestImmRanked) {
+          bestImmRanked = ranked;
+          bestImmIdx = j;
+          bestImmEm = em;
+          bestImmRatio = mr;
+        }
+      }
+
+      if (bestImmIdx >= 0) {
+        // If a stronger earlier event outside immSet matches much better, skip immediate jump and let Phase 3 seed it
+        let strongerEarlierExists = false;
+        const backStart = this.getBackScanStart(this.currIdx, 32);
+        for (let k = backStart; k <= backMaxIdx; k++) {
+          if (immSet.has(k)) continue;
+          const ck = this.compiled[k];
+          if (ck.attackKeys.length === 0) continue;
+          if (this.emissionScore(ck, frame, false) >= bestImmEm + 0.8) {
+            strongerEarlierExists = true;
+            break;
+          }
+        }
+
+        if (!strongerEarlierExists) {
+          for (let k = 0; k < NUM_KEYS; k++) this.pedalMemory[k] *= 0.45;
+          this.rememberPlayedPitches(this.compiled[bestImmIdx]);
+          const target = isWaitMode ? Math.min(N - 1, bestImmIdx + 1) : bestImmIdx;
+          this.jumpTo(target);
+          this.refractorySec = 0.14;
+          this.resumeBoostSec = 0;
+          return { jumped: true, matchedIdx: bestImmIdx, ratio: bestImmRatio };
+        }
+      }
+    }
+
+    // Phase 3: Seed new 'fwd' and 'back' chains (no single-frame forward teleports except final event N-1)
+    if (
+      effCurrEm < 3.5 &&
+      (isWaitMode || next1Em < 4.0) &&
+      (hasAnyOnset || rmsRising || maxRecoveryOnset >= 0.18)
+    ) {
+      const fwdSeeds: { idx: number; em: number; rank: number }[] = [];
+      for (let j = this.currIdx + 1; j <= fwdScanEnd; j++) {
+        const cj = this.compiled[j];
+        if (cj.attackKeys.length === 0) continue;
+        const on = maxOnsetForEvent(cj);
+        if (on < 0.16) continue;
+        const mr = this.matchRatio(cj, frame);
+        if (mr < 0.72) continue;
+        const em = this.emissionScore(cj, frame, false);
+        if (em < 4.1 || em <= Math.max(effCurrEm + 1.15, currEm + 0.6)) continue;
+        if (!isWaitMode && j > this.currIdx + 1 && em <= next1Em + 0.55) continue;
+
+        // End-of-piece single-event fallback ONLY on very last event N-1
+        if (
+          j === N - 1 &&
+          em >= 5.2 &&
+          mr >= 0.95 &&
+          on >= 0.28 &&
+          effCurrEm < 2.8 &&
+          (this.resumeBoostSec > 0 || this.timeInCurr >= scaledExpDur * 1.2)
+        ) {
+          for (let step = this.currIdx; step <= N - 1; step++) {
+            this.rememberPlayedPitches(this.compiled[step]);
+          }
+          this.jumpTo(N - 1);
+          this.refractorySec = 0.12;
+          this.resumeBoostSec = 0;
+          return { jumped: true, matchedIdx: N - 1, ratio: mr };
+        }
+
+        const rank = em - 0.015 * (j - this.currIdx) + (j === nextM1 ? 0.12 : 0);
+        fwdSeeds.push({ idx: j, em, rank });
+      }
+      fwdSeeds.sort((a, b) => b.rank - a.rank);
+      for (const s of fwdSeeds.slice(0, 4)) {
+        if (!this.recoveryChains.some((ch) => ch.dir === 'fwd' && ch.lastIdx === s.idx)) {
+          this.recoveryChains.push({
+            lastIdx: s.idx,
+            hits: 1,
+            lastTs: this.elapsedSec,
+            avgEm: s.em,
+            dir: 'fwd',
+          });
+        }
+      }
+
+      if (backMaxIdx >= 0) {
+        const backStart = this.getBackScanStart(this.currIdx, 32);
+        const backSeeds: { idx: number; em: number; rank: number }[] = [];
+        for (let j = backStart; j <= backMaxIdx; j++) {
+          const cj = this.compiled[j];
+          if (cj.attackKeys.length === 0) continue;
+          const on = maxOnsetForEvent(cj);
+          if (on < 0.18) continue;
+          const mr = this.matchRatio(cj, frame);
+          if (mr < 0.75) continue;
+          const em = this.emissionScore(cj, frame, false);
+          if (em < 4.2 || em <= Math.max(effCurrEm + 1.2, currEm + 0.6) || em <= next1Em + 0.9) continue;
+          const rank =
+            em -
+            0.015 * (this.currIdx - j) +
+            (j === currMStart ? 0.25 : j === prevMStart ? 0.15 : 0);
+          backSeeds.push({ idx: j, em, rank });
+        }
+        backSeeds.sort((a, b) => b.rank - a.rank);
+        for (const s of backSeeds.slice(0, 4)) {
+          if (!this.recoveryChains.some((ch) => ch.dir === 'back' && ch.lastIdx === s.idx)) {
+            this.recoveryChains.push({
+              lastIdx: s.idx,
+              hits: 1,
+              lastTs: this.elapsedSec,
+              avgEm: s.em,
+              dir: 'back',
+            });
+          }
+        }
+      }
+
+      const sortChains = (arr: RecoveryChain[]) =>
+        arr
+          .sort((a, b) => b.hits - a.hits || b.avgEm - a.avgEm || b.lastTs - a.lastTs)
+          .slice(0, 6);
+      const fwdChains = sortChains(this.recoveryChains.filter((c) => c.dir === 'fwd'));
+      const backChains = sortChains(this.recoveryChains.filter((c) => c.dir === 'back'));
+      this.recoveryChains = [...fwdChains, ...backChains];
+    }
+
+    return { jumped: false, matchedIdx: -1, ratio: 0 };
+  }
+
   /**
    * Process one DSP frame (hop = dtSec, typically 0.025 s).
    */
@@ -372,6 +764,7 @@ export class ScoreFollower {
       this.silenceSec += this.frameDt;
       this.resumeBoostSec = 0;
       this.prevRms = frame.rms;
+      this.prevOnsetFlux = frame.onsetFlux;
       this.logBelief.fill(LOG_EPS);
       this.logBelief[this.currIdx] = 0;
       if (this.currIdx + 1 < N) this.logBelief[this.currIdx + 1] = -1.6;
@@ -392,11 +785,10 @@ export class ScoreFollower {
       };
     }
 
-    // Returning from silence (e.g., quiet/missed measure or breath at barline): boost next-measure capture briefly
+    // Returning from silence (e.g., quiet/missed measure or breath at barline): boost recovery briefly
     if (this.silenceSec >= 0.14) {
       this.resumeBoostSec = 0.85;
-      this.aheadCandIdx = -1;
-      this.aheadCandHits = 0;
+      this.recoveryChains = [];
     } else if (this.resumeBoostSec > 0) {
       this.resumeBoostSec = Math.max(0, this.resumeBoostSec - this.frameDt);
     }
@@ -419,8 +811,31 @@ export class ScoreFollower {
     const hasAnyOnset = frame.onsetFlux > 0.14;
     const rmsRising = frame.rms > this.prevRms * 1.08;
     const nextM1 = this.getNextMeasureStart(this.currIdx, 1);
+    const currMStart = this.getMeasureStartForEvent(this.currIdx, 0);
 
-    // Wait mode: stay put until expected note(s) sound — OR advance cleanly if player moved to the next note/measure
+    // Check onset ahead (+1..+3, start of next measure) AND behind (-1, -2, current measure start)
+    // so soft attacks forward or backward wake the follower without breaking pauseDrift === 0
+    let maxRecoveryOnset = 0;
+    for (let k = 1; k <= 3 && this.currIdx + k < N; k++) {
+      const mo = maxOnsetForEvent(this.compiled[this.currIdx + k]);
+      if (mo > maxRecoveryOnset) maxRecoveryOnset = mo;
+    }
+    if (nextM1 > this.currIdx + 3) {
+      for (let k = 0; k < 2 && nextM1 + k < N; k++) {
+        const mo = maxOnsetForEvent(this.compiled[nextM1 + k]);
+        if (mo > maxRecoveryOnset) maxRecoveryOnset = mo;
+      }
+    }
+    for (let k = 1; k <= 2 && this.currIdx - k >= 0; k++) {
+      const mo = maxOnsetForEvent(this.compiled[this.currIdx - k]);
+      if (mo > maxRecoveryOnset) maxRecoveryOnset = mo;
+    }
+    if (currMStart >= 0 && currMStart < this.currIdx) {
+      const mo = maxOnsetForEvent(this.compiled[currMStart]);
+      if (mo > maxRecoveryOnset) maxRecoveryOnset = mo;
+    }
+
+    // Wait mode: stay put until expected note(s) sound — OR recover forward/backward cleanly via tryRecovery
     if (this.followMode === 'wait' && this.currIdx < N) {
       const cWait = this.compiled[this.currIdx];
       const matched = this.countMatchedPitches(cWait, frame);
@@ -433,6 +848,8 @@ export class ScoreFollower {
         this.lastConfidence = matched.length / Math.max(1, cWait.attackKeys.length);
         if (nextIdx !== this.currIdx && this.refractorySec <= 0) {
           this.rememberPlayedPitches(cWait);
+          this.lastMoveFromIdx = this.currIdx;
+          this.lastMoveTs = this.elapsedSec;
           this.currIdx = nextIdx;
           this.timeInCurr = 0;
           this.refractorySec = 0.08;
@@ -440,60 +857,38 @@ export class ScoreFollower {
         }
       } else {
         this.lastConfidence = 0.35;
-        // Look ahead to next note(s) and next 1–2 measures so Wait mode never deadlocks on a missed measure
-        if (this.refractorySec <= 0 && (hasAnyOnset || rmsRising || this.timeInCurr >= 0.25)) {
-          const scanEnd = this.getAheadScanEnd(this.currIdx, 36);
-          const currEm = this.emissionScore(cWait, frame, true);
-          let bestIdx = -1;
-          let bestScore = -Infinity;
-          let bestRatio = 0;
-          let bestOnset = 0;
-
-          for (let j = this.currIdx + 1; j <= scanEnd; j++) {
-            const cj = this.compiled[j];
-            if (cj.attackKeys.length === 0) continue;
-            const mr = this.matchRatio(cj, frame);
-            if (mr < 0.75) continue;
-            const on = maxOnsetForEvent(cj);
-            const em = this.emissionScore(cj, frame, false);
-            const isNextMeasStart = j === nextM1;
-            const ranked = em + (isNextMeasStart ? 0.35 : 0);
-            if (ranked > bestScore) {
-              bestScore = ranked;
-              bestIdx = j;
-              bestRatio = mr;
-              bestOnset = on;
-            }
-          }
-
-          if (bestIdx > this.currIdx && bestScore >= 4.0 && bestScore > currEm + 1.0 && bestOnset >= 0.14) {
-            const isSequential =
-              this.aheadCandIdx >= 0 &&
-              bestIdx >= this.aheadCandIdx &&
-              bestIdx <= this.aheadCandIdx + 2;
-            if (isSequential) {
-              this.aheadCandHits++;
-            } else {
-              this.aheadCandHits = 1;
-            }
-            this.aheadCandIdx = bestIdx;
-            const instant = bestRatio >= 0.99 && bestOnset >= 0.30 && bestScore >= 5.0 && currEm < 3.0;
-            if (instant || this.aheadCandHits >= 2) {
-              for (let step = this.currIdx; step <= bestIdx; step++) {
-                this.rememberPlayedPitches(this.compiled[step]);
-              }
-              const targetNext = Math.min(N - 1, bestIdx + 1);
-              this.recentMatchedPitches = this.countMatchedPitches(this.compiled[bestIdx], frame);
-              this.lastConfidence = bestRatio;
-              this.jumpTo(targetNext);
-              this.refractorySec = 0.14;
-              didRelocalize = true;
-            }
+        if (
+          this.refractorySec <= 0 &&
+          (hasAnyOnset || rmsRising || maxRecoveryOnset >= 0.16 || this.timeInCurr >= 0.25)
+        ) {
+          const currEmW = this.emissionScore(cWait, frame, true);
+          const next1EmW =
+            this.currIdx + 1 < N ? this.emissionScore(this.compiled[this.currIdx + 1], frame, false) : -99;
+          const next2EmW =
+            this.currIdx + 2 < N ? this.emissionScore(this.compiled[this.currIdx + 2], frame, false) : -99;
+          const scaledExpDurW = Math.max(0.08, cWait.expectedSec / this.tempoFactor);
+          const rec = this.tryRecovery(
+            frame,
+            currEmW,
+            next1EmW,
+            next2EmW,
+            scaledExpDurW,
+            hasAnyOnset,
+            rmsRising,
+            maxRecoveryOnset,
+            maxOnsetForEvent,
+            true
+          );
+          if (rec.jumped) {
+            this.recentMatchedPitches = this.countMatchedPitches(this.compiled[rec.matchedIdx], frame);
+            this.lastConfidence = rec.ratio;
+            didRelocalize = true;
           }
         }
       }
 
       this.prevRms = frame.rms;
+      this.prevOnsetFlux = frame.onsetFlux;
       const evW = this.events[this.currIdx];
       return {
         eventIdx: this.currIdx,
@@ -511,23 +906,11 @@ export class ScoreFollower {
       };
     }
 
-    // Check onset ahead in tight window (+1..+3) AND start of the next measure (so soft next-measure attacks break out!)
-    let maxNextOnset = 0;
-    for (let k = 1; k <= 3 && this.currIdx + k < N; k++) {
-      const mo = maxOnsetForEvent(this.compiled[this.currIdx + k]);
-      if (mo > maxNextOnset) maxNextOnset = mo;
-    }
-    if (nextM1 > this.currIdx + 3) {
-      for (let k = 0; k < 2 && nextM1 + k < N; k++) {
-        const mo = maxOnsetForEvent(this.compiled[nextM1 + k]);
-        if (mo > maxNextOnset) maxNextOnset = mo;
-      }
-    }
-
     // Freeze state propagation during smooth decaying sustain-pedal tails (no new hammer attack & RMS not rising!)
-    const isDecayingTail = !hasAnyOnset && !rmsRising && maxNextOnset < 0.14 && frame.rms <= this.prevRms * 1.02;
+    const isDecayingTail = !hasAnyOnset && !rmsRising && maxRecoveryOnset < 0.14 && frame.rms <= this.prevRms * 1.02;
     this.prevRms = frame.rms;
     if (isDecayingTail) {
+      this.prevOnsetFlux = frame.onsetFlux;
       const decay = Math.exp(-this.frameDt / 1.45);
       for (let k = 0; k < NUM_KEYS; k++) this.pedalMemory[k] *= decay;
       const evT = this.events[this.currIdx];
@@ -643,111 +1026,108 @@ export class ScoreFollower {
             absConf > 0.22;
 
       if (allowAdvance) {
-        if (delta === 1 && this.timeInCurr > 0.08 && this.timeInCurr < currComp.expectedSec * 3.0) {
-          const obsRatio = currComp.expectedSec / this.timeInCurr;
-          const clampedRatio = Math.max(0.45, Math.min(2.2, obsRatio));
-          this.tempoFactor = this.tempoFactor * 0.86 + clampedRatio * 0.14;
+        // After a mistake or pause, don't let a weak partial forward match (e.g. shared bass note) swallow an unambiguous backtrack
+        let interceptedBack = false;
+        if (
+          delta > 0 &&
+          (delta >= 2 || bestEm < 6.0) &&
+          (this.resumeBoostSec > 0 || this.recentMismatchCount >= 1 || (delta >= 2 && bestEm < 5.5)) &&
+          this.currIdx > 0
+        ) {
+          const strictOnly = this.resumeBoostSec <= 0 && this.recentMismatchCount < 1;
+          const prevMStart = this.getMeasureStartForEvent(this.currIdx, -1);
+          const backCands = new Set<number>();
+          for (let bj = Math.max(0, this.currIdx - 6); bj < this.currIdx; bj++) backCands.add(bj);
+          if (currMStart >= 0 && currMStart < this.currIdx) backCands.add(currMStart);
+          if (prevMStart >= 0 && prevMStart < this.currIdx && this.currIdx - prevMStart <= 32) backCands.add(prevMStart);
+
+          let bestBIdx = -1;
+          let bestBScore = -Infinity;
+          for (const bj of backCands) {
+            const cb = this.compiled[bj];
+            if (cb.attackKeys.length === 0) continue;
+            const bOn = maxOnsetForEvent(cb);
+            if (bOn < (strictOnly ? 0.35 : 0.28)) continue;
+            if (
+              bj === this.lastMoveFromIdx &&
+              this.elapsedSec - this.lastMoveTs < 0.24 &&
+              this.resumeBoostSec <= 0 &&
+              bOn < 0.34
+            ) {
+              continue;
+            }
+            const bMr = this.matchRatio(cb, frame);
+            if (bMr < 0.95) continue;
+            const bEm = this.emissionScore(cb, frame, false);
+            const minBEm = strictOnly ? 6.5 : 5.6;
+            const minOverBest = strictOnly ? 1.8 : 1.4;
+            if (bEm < minBEm || bEm <= bestEm + minOverBest || bEm <= currEm + 1.8) continue;
+            const ranked = bEm + (bj === currMStart ? 0.30 : bj === prevMStart ? 0.18 : 0) - 0.03 * (this.currIdx - bj);
+            if (ranked > bestBScore) {
+              bestBScore = ranked;
+              bestBIdx = bj;
+            }
+          }
+
+          if (bestBIdx >= 0) {
+            for (let k = 0; k < NUM_KEYS; k++) this.pedalMemory[k] *= 0.45;
+            this.rememberPlayedPitches(this.compiled[bestBIdx]);
+            this.jumpTo(bestBIdx);
+            this.refractorySec = 0.14;
+            this.resumeBoostSec = 0;
+            didRelocalize = true;
+            interceptedBack = true;
+          }
         }
-        for (let step = this.currIdx; step <= Math.min(bestJ, N - 1); step++) {
-          this.rememberPlayedPitches(this.compiled[step]);
+
+        if (!interceptedBack) {
+          if (delta === 1 && this.timeInCurr > 0.08 && this.timeInCurr < currComp.expectedSec * 3.0) {
+            const obsRatio = currComp.expectedSec / this.timeInCurr;
+            const clampedRatio = Math.max(0.45, Math.min(2.2, obsRatio));
+            this.tempoFactor = this.tempoFactor * 0.86 + clampedRatio * 0.14;
+          }
+          for (let step = this.currIdx; step <= Math.min(bestJ, N - 1); step++) {
+            this.rememberPlayedPitches(this.compiled[step]);
+          }
+          const newComp = this.compiled[bestJ];
+          this.lastMoveFromIdx = this.currIdx;
+          this.lastMoveTs = this.elapsedSec;
+          this.currIdx = bestJ;
+          this.timeInCurr = 0;
+          this.clearRecoveryState();
+          this.refractorySec = Math.max(0.095, Math.min(0.24, (newComp.expectedSec / this.tempoFactor) * 0.45));
+          this.logBelief.fill(LOG_EPS);
+          this.logBelief[bestJ] = 0;
+          if (bestJ + 1 < N) this.logBelief[bestJ + 1] = -1.6;
         }
-        const newComp = this.compiled[bestJ];
-        this.currIdx = bestJ;
-        this.timeInCurr = 0;
-        this.clearRecoveryState();
-        this.refractorySec = Math.max(0.095, Math.min(0.24, (newComp.expectedSec / this.tempoFactor) * 0.45));
-        this.logBelief.fill(LOG_EPS);
-        this.logBelief[bestJ] = 0;
-        if (bestJ + 1 < N) this.logBelief[bestJ + 1] = -1.6;
       }
     }
 
-    // Missed-measure / multi-error recovery:
-    // Scans ahead up to 2 full measures (capped at +36 events) whenever the tight HMM window did not advance
-    // and there is real active acoustic attack energy — works even on soft playing (no hard rms > 0.025 gate!).
+    // Missed-measure & mistake-backtrack recovery (shared sequential multi-chain matcher)
     if (
       this.currIdx === prevIdx &&
       this.refractorySec <= 0 &&
-      (hasAnyOnset || rmsRising || maxNextOnset >= 0.18)
+      (hasAnyOnset || rmsRising || maxRecoveryOnset >= 0.16)
     ) {
-      const scanStart = Math.min(N - 1, this.currIdx + 1);
-      const scanEnd = this.getAheadScanEnd(this.currIdx, 36);
-      if (scanEnd > this.currIdx) {
-        let bestAhead = -1;
-        let bestAheadScore = -Infinity;
-        let bestAheadEm = -Infinity;
-        let bestAheadOnset = 0;
-        let bestAheadRatio = 0;
-
-        for (let j = scanStart; j <= scanEnd; j++) {
-          const cj = this.compiled[j];
-          if (cj.attackKeys.length === 0) continue;
-          const on = maxOnsetForEvent(cj);
-          if (on < 0.16 && !hasAnyOnset) continue;
-          const em = this.emissionScore(cj, frame, false);
-          if (em < 3.8) continue;
-          const isNextMeasStart = j === nextM1;
-          const ranked = em + (isNextMeasStart ? 0.25 : 0);
-          if (ranked > bestAheadScore) {
-            bestAheadScore = ranked;
-            bestAhead = j;
-            bestAheadEm = em;
-            bestAheadOnset = on;
-            bestAheadRatio = this.matchRatio(cj, frame);
-          }
-        }
-
-        const isNextMeasZone = nextM1 > 0 && bestAhead >= nextM1;
-        const margin =
-          this.resumeBoostSec > 0 || this.stuckAttacks >= 1 || (isNextMeasZone && currEm < 3.6)
-            ? 1.05
-            : 1.65;
-
-        if (bestAhead > this.currIdx && bestAheadEm > currEm + margin && bestAheadOnset >= 0.16) {
-          // Track consecutive matching or sequentially advancing hits (e.g., m+1 beat 1 -> m+1 beat 2)
-          const sameOrNextStep =
-            this.aheadCandIdx >= 0 &&
-            this.elapsedSec - this.lastAheadAttackTs <= 2.2 &&
-            bestAhead >= this.aheadCandIdx &&
-            bestAhead <= this.aheadCandIdx + 2;
-
-          if (sameOrNextStep && this.elapsedSec - this.lastAheadAttackTs >= 0.05) {
-            this.aheadCandHits++;
-            this.lastAheadAttackTs = this.elapsedSec;
-            this.aheadCandIdx = bestAhead;
-          } else if (!sameOrNextStep) {
-            this.aheadCandHits = 1;
-            this.lastAheadAttackTs = this.elapsedSec;
-            this.aheadCandIdx = bestAhead;
-          }
-
-          if (currEm < 3.6 || bestAheadEm > currEm + 1.8) {
-            this.stuckAttacks++;
-          }
-
-          // Instant jump when a clear, unambiguous attack lands on the next measure right after silence/missed measure
-          const instantNextMeasure =
-            bestAheadEm >= 4.9 &&
-            bestAheadOnset >= 0.28 &&
-            bestAheadRatio >= 0.75 &&
-            currEm < 3.2 &&
-            (isNextMeasZone || this.resumeBoostSec > 0 || this.timeInCurr >= scaledExpDur * 0.85);
-
-          if (instantNextMeasure || this.aheadCandHits >= 2 || (this.stuckAttacks >= 2 && bestAheadEm > currEm + 1.05)) {
-            for (let step = this.currIdx; step <= bestAhead; step++) {
-              this.rememberPlayedPitches(this.compiled[step]);
-            }
-            this.jumpTo(bestAhead);
-            this.refractorySec = 0.12;
-            this.resumeBoostSec = 0;
-            didRelocalize = true;
-          }
-        } else if (currEm >= 4.0 && this.lastConfidence > 0.55) {
-          // Only clear recovery when currIdx is genuinely matching well
-          this.clearRecoveryState();
-        }
+      const rec = this.tryRecovery(
+        frame,
+        currEm,
+        next1Em,
+        next2Em,
+        scaledExpDur,
+        hasAnyOnset,
+        rmsRising,
+        maxRecoveryOnset,
+        maxOnsetForEvent,
+        false
+      );
+      if (rec.jumped) {
+        didRelocalize = true;
+      } else if (currEm >= 4.2 && this.lastConfidence > 0.60) {
+        // Only clear recovery when currIdx is genuinely matching well
+        this.clearRecoveryState();
       }
-    } else if (this.currIdx !== prevIdx || (this.lastConfidence > 0.62 && currEm >= 4.2)) {
+    } else if (this.currIdx !== prevIdx || (this.lastConfidence > 0.60 && currEm >= 4.2)) {
       this.clearRecoveryState();
     }
 
@@ -755,6 +1135,7 @@ export class ScoreFollower {
     const decay = Math.exp(-this.frameDt / 1.45);
     for (let k = 0; k < NUM_KEYS; k++) this.pedalMemory[k] *= decay;
 
+    this.prevOnsetFlux = frame.onsetFlux;
     const ev = this.events[this.currIdx];
     const matched = this.countMatchedPitches(this.compiled[this.currIdx], frame);
     if (matched.length > 0) this.recentMatchedPitches = matched;

@@ -1221,6 +1221,8 @@ export interface RenderOptions {
   bottomSafePx?: number;
   leftSafePx?: number;
   rightSafePx?: number;
+  smoothTopExtSp?: number;
+  smoothBotExtSp?: number;
 }
 
 function getPalette(theme: ReaderTheme) {
@@ -1883,171 +1885,74 @@ function drawMeasureContent(
   ctx.stroke();
 }
 
-/**
- * Render one Retina Canvas2D frame of the score in continuous A4 Ribbon mode OR wrapped A4 Page mode.
- */
-export function renderScoreCanvas(
-  ctx: CanvasRenderingContext2D,
-  score: PianoScore,
-  layout: ScoreLayout,
-  opts: RenderOptions
-): void {
-  const pal = getPalette(opts.theme);
-  const { width, height, scrollX, anchorRatio, currentEventIdx, isFollowing } = opts;
-  const sp = layout.staffSpacePx;
-  const matchedSet = new Set(opts.matchedPitches);
-  const showFingerings = opts.showFingerings !== false;
-
-  ctx.save();
-  ctx.fillStyle = pal.bg;
-  ctx.fillRect(0, 0, width, height);
-
-  if (opts.viewMode === 'page') {
-    renderPageMode(ctx, score, layout, opts, pal, matchedSet, showFingerings);
-    ctx.restore();
-    return;
-  }
-
-  // Center the grand staff vertically inside the unobstructed [topSafePx, height - bottomSafePx] band
-  const totalGrandH = layout.totalHeightSpaces * sp;
-  const topSafe = opts.topSafePx ?? 58;
-  const bottomSafe = opts.bottomSafePx ?? 122;
-  const leftSafe = Math.max(0, opts.leftSafePx ?? 0);
-  const freeBandH = Math.max(totalGrandH, height - topSafe - bottomSafe);
-  const trebleTopY = Math.max(topSafe + sp * 2.2, topSafe + (freeBandH - totalGrandH) * 0.46);
-  const bassTopY = trebleTopY + (4 + layout.grandStaffGapSpaces) * sp;
-  const anchorScreenX = getEffectiveAnchorX(width, anchorRatio, layout, leftSafe);
-  const headerW = layout.stickyHeaderWidthPx;
-  const headerRightX = leftSafe + headerW;
-  const worldOffsetX = anchorScreenX - scrollX;
-
-  // Soft vertical playhead glow column at anchorScreenX
-  const glowHalfW = sp * 2.1;
-  const grad = ctx.createLinearGradient(anchorScreenX - glowHalfW, 0, anchorScreenX + glowHalfW, 0);
-  grad.addColorStop(0, 'rgba(79,110,247,0)');
-  grad.addColorStop(0.5, pal.cursorGlow);
-  grad.addColorStop(1, 'rgba(79,110,247,0)');
-  ctx.fillStyle = grad;
-  ctx.fillRect(anchorScreenX - glowHalfW, trebleTopY - sp * 3.2, glowHalfW * 2, totalGrandH + sp * 6.4);
-
-  // Continuous staff lines across the entire viewport width
-  drawStaffLines(ctx, leftSafe, width, trebleTopY, sp, pal.staffLine);
-  drawStaffLines(ctx, leftSafe, width, bassTopY, sp, pal.staffLine);
-
-  // Draw visible measures (virtualized culling!)
-  const minWorldX = -worldOffsetX - sp * 8;
-  const maxWorldX = width - worldOffsetX + sp * 8;
-  const div = score.divisions || 48;
-
-  for (let i = 0; i < layout.measures.length; i++) {
-    const m = layout.measures[i];
-    if (m.x + m.width < minWorldX) continue;
-    if (m.x > maxWorldX) break;
-    drawMeasureContent(
-      ctx,
-      m,
-      layout.beamGroups.get(i) || [],
-      worldOffsetX,
-      trebleTopY,
-      bassTopY,
-      sp,
-      layout.grandStaffGapSpaces,
-      pal,
-      currentEventIdx,
-      matchedSet,
-      div,
-      false,
-      showFingerings
-    );
-  }
-
-  // Final double barline at end of piece
-  if (layout.measures.length > 0) {
-    const last = layout.measures[layout.measures.length - 1];
-    const ex = last.x + last.width + worldOffsetX;
-    if (ex > headerRightX && ex < width + 20) {
-      ctx.fillStyle = pal.barline;
-      ctx.fillRect(ex + sp * 0.25, trebleTopY, sp * 0.35, bassTopY + sp * 4 - trebleTopY);
-    }
-  }
-
-  // Crisp cursor playhead line at anchorScreenX
-  ctx.save();
-  ctx.strokeStyle = isFollowing ? pal.cursorLine : pal.inkDim;
-  ctx.globalAlpha = isFollowing ? 0.92 : 0.42;
-  ctx.lineWidth = Math.max(1.8, sp * 0.24);
-  ctx.beginPath();
-  ctx.moveTo(anchorScreenX, trebleTopY - sp * 2.2);
-  ctx.lineTo(anchorScreenX, bassTopY + sp * 5.6);
-  ctx.stroke();
-  ctx.restore();
-
-  // Sticky left grand-staff header (shifted past Dynamic Island via leftSafe)
-  ctx.save();
-  ctx.fillStyle = pal.headerBg;
-  ctx.fillRect(0, 0, headerRightX, height);
-  const fade = ctx.createLinearGradient(headerRightX, 0, headerRightX + sp * 1.2, 0);
-  fade.addColorStop(0, pal.headerBg);
-  fade.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = fade;
-  ctx.fillRect(headerRightX, 0, sp * 1.2, height);
-
-  ctx.strokeStyle = pal.headerBorder;
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(headerRightX, trebleTopY - sp * 1.2);
-  ctx.lineTo(headerRightX, bassTopY + sp * 5.2);
-  ctx.stroke();
-
-  drawStaffLines(ctx, leftSafe + sp * 1.85, headerRightX, trebleTopY, sp, pal.staffLine);
-  drawStaffLines(ctx, leftSafe + sp * 1.85, headerRightX, bassTopY, sp, pal.staffLine);
-
-  ctx.strokeStyle = pal.barline;
-  ctx.lineWidth = Math.max(1.4, sp * 0.18);
-  ctx.beginPath();
-  ctx.moveTo(leftSafe + sp * 1.85, trebleTopY);
-  ctx.lineTo(leftSafe + sp * 1.85, bassTopY + sp * 4);
-  ctx.stroke();
-
-  ctx.save();
-  const grandH = bassTopY + sp * 4 - trebleTopY;
-  ctx.font = `${grandH}px "Bravura", serif`;
-  ctx.fillStyle = pal.ink;
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'alphabetic';
-  ctx.fillText(SMUFL.brace, leftSafe + sp * 0.55, bassTopY + sp * 4);
-  ctx.restore();
-
-  const visibleM =
-    layout.measures.find((m) => m.x + m.width >= scrollX - sp * 4) || layout.measures[0];
-  const actKey = visibleM ? visibleM.key : 0;
-  const actTime = visibleM ? visibleM.time : ([4, 4] as [number, number]);
-  const actClefs = visibleM ? visibleM.clefs : (['G2', 'F4'] as [ClefCode, ClefCode]);
-
-  ctx.font = `${sp * 4}px "Bravura", serif`;
-  drawClef(ctx, leftSafe + sp * 2.35, trebleTopY, sp, actClefs[0], pal.ink);
-  drawClef(ctx, leftSafe + sp * 2.35, bassTopY, sp, actClefs[1], pal.ink);
-  const afterKeyX = drawKeySig(ctx, leftSafe + sp * 5.5, trebleTopY, sp, actKey, actClefs[0], pal.ink);
-  drawKeySig(ctx, leftSafe + sp * 5.5, bassTopY, sp, actKey, actClefs[1], pal.ink);
-  if (afterKeyX + sp * 1.2 < headerRightX) {
-    drawTimeSig(ctx, afterKeyX + sp * 1.25, trebleTopY, sp, actTime[0], actTime[1], pal.ink);
-    drawTimeSig(ctx, afterKeyX + sp * 1.25, bassTopY, sp, actTime[0], actTime[1], pal.ink);
-  }
-  ctx.restore();
-
-  ctx.restore();
+export interface RibbonFraming {
+  bandTop: number;
+  bandBot: number;
+  availH: number;
+  topExtSp: number;
+  botExtSp: number;
+  rawTopExtSp: number;
+  rawBotExtSp: number;
+  fitScale: number;
+  trebleTopY: number;
+  bassTopY: number;
+  virtWidth: number;
+  virtLeftSafe: number;
+  anchorScreenX: number;
+  headerRightX: number;
+  worldOffsetX: number;
+  screenAnchorX: number;
+  screenTopY: number;
+  screenBottomY: number;
 }
 
-function computeSystemVerticalExtentsSp(
+export interface PageSystem {
+  measures: RenderedMeasure[];
+  startIdx: number;
+  contentW: number;
+  topExtSp: number;
+  botExtSp: number;
+}
+
+export interface PlacedPageSystem extends PageSystem {
+  sysIdx: number;
+  trebleTopY: number;
+  bassTopY: number;
+  sysBottomY: number;
+  screenTopY: number;
+  screenBottomY: number;
+}
+
+export interface PageFraming {
+  bandTop: number;
+  bandBot: number;
+  availH: number;
+  pageScale: number;
+  virtStartX: number;
+  visibleSystems: PlacedPageSystem[];
+}
+
+export function computeSystemVerticalExtentsSp(
   measures: RenderedMeasure[],
   showFingerings: boolean
 ): { topExtSp: number; botExtSp: number } {
-  let topExtSp = 2.8; // baseline clearance for measure number above treble top line
-  let botExtSp = 1.6; // baseline clearance below bass bottom line
+  let topExtSp = 3.0; // baseline clearance for measure number above treble top line
+  let botExtSp = 2.2; // baseline clearance below bass bottom line
 
   for (const m of measures) {
-    // Group notes by chordGroupId to estimate stacked fingering heights
-    const chordCounts = new Map<number, { staff: 1 | 2; minPos: number; maxPos: number; up: boolean; fingCount: number; accTop: number; accBot: number }>();
+    // Group notes by chordGroupId to match stacked fingering placement in drawMeasureContent 1-to-1
+    const chordCounts = new Map<
+      number,
+      {
+        staff: 1 | 2;
+        minPos: number;
+        maxPos: number;
+        up: boolean;
+        fingCount: number;
+        accTop: number;
+        accBot: number;
+      }
+    >();
     for (const n of m.notes) {
       let c = chordCounts.get(n.chordGroupId);
       const ab = n.accToDraw !== null ? getAccidentalBoxSp(n.accToDraw) : null;
@@ -2076,14 +1981,16 @@ function computeSystemVerticalExtentsSp(
 
     for (const [, c] of chordCounts) {
       if (c.staff === 1) {
-        const elemTop = Math.min(c.minPos - (c.up ? 3.4 : 0.8), c.accTop - 0.5);
-        const fingH = c.fingCount > 0 ? 0.9 + (c.fingCount - 1) * 1.38 + 1.0 : 0;
-        const neededTop = Math.max(0, -Math.min(0, elemTop) + fingH) + 0.9;
+        const elemTop = Math.min(c.minPos - (c.up ? 3.5 : 0.9), c.accTop - 0.55);
+        const baseTop = Math.max(0.85, -Math.min(0, elemTop));
+        const fingExtra = c.fingCount > 0 ? (c.fingCount - 1) * 1.38 + 1.25 : 0.5;
+        const neededTop = baseTop + fingExtra + 0.95; // includes measure number clearance
         topExtSp = Math.max(topExtSp, neededTop);
       } else {
-        const elemBot = Math.max(c.maxPos + (!c.up ? 3.4 : 0.8), c.accBot + 0.7);
-        const fingH = c.fingCount > 0 ? 0.95 + (c.fingCount - 1) * 1.38 + 0.9 : 0;
-        const neededBot = Math.max(0, Math.max(4, elemBot) - 4 + fingH);
+        const elemBot = Math.max(c.maxPos + (!c.up ? 3.5 : 1.0), c.accBot + 0.75);
+        const baseBot = Math.max(0.95, Math.max(4, elemBot) - 4);
+        const fingExtra = c.fingCount > 0 ? (c.fingCount - 1) * 1.38 + 1.25 : 0.55;
+        const neededBot = baseBot + fingExtra + 0.45;
         botExtSp = Math.max(botExtSp, neededBot);
       }
     }
@@ -2102,6 +2009,387 @@ function computeSystemVerticalExtentsSp(
   };
 }
 
+export function computeRibbonFraming(layout: ScoreLayout, opts: RenderOptions): RibbonFraming {
+  const sp = layout.staffSpacePx;
+  const topSafe = Math.max(0, opts.topSafePx ?? 58);
+  const bottomSafe = Math.max(0, opts.bottomSafePx ?? 122);
+  const leftSafe = Math.max(0, opts.leftSafePx ?? 0);
+  const bandTop = topSafe;
+  const bandBot = Math.max(bandTop + 80, opts.height - bottomSafe);
+  const availH = bandBot - bandTop;
+  const showFingerings = opts.showFingerings !== false;
+
+  // Estimate visible measures with generous ±1 measure margin (and wide lookahead for min zoom-out)
+  const estAnchorX = getEffectiveAnchorX(opts.width, opts.anchorRatio, layout, leftSafe);
+  const estOffsetX = estAnchorX - opts.scrollX;
+  const minWorldEst = -estOffsetX - sp * 4;
+  const maxWorldEst = opts.width / 0.55 - estOffsetX + sp * 4;
+
+  let firstVis = -1;
+  let lastVis = -1;
+  for (let i = 0; i < layout.measures.length; i++) {
+    const m = layout.measures[i];
+    if (m.x + m.width < minWorldEst) continue;
+    if (m.x > maxWorldEst) break;
+    if (firstVis < 0) firstVis = i;
+    lastVis = i;
+  }
+
+  let visMeasures: RenderedMeasure[] = [];
+  if (firstVis >= 0) {
+    const padStart = Math.max(0, firstVis - 1);
+    const padEnd = Math.min(layout.measures.length - 1, lastVis + 1);
+    visMeasures = layout.measures.slice(padStart, padEnd + 1);
+  } else if (layout.measures.length > 0) {
+    const activeEv = layout.events[opts.currentEventIdx];
+    const mIdx = activeEv ? activeEv.measureIdx : 0;
+    visMeasures = [layout.measures[Math.min(layout.measures.length - 1, Math.max(0, mIdx))]];
+  }
+
+  const { topExtSp: rawTopExtSp, botExtSp: rawBotExtSp } = computeSystemVerticalExtentsSp(
+    visMeasures,
+    showFingerings
+  );
+  // Upward-clamp smoothed extents so newly entering tall chords/ledger notes never exceed the safe band
+  const topExtSp = Math.max(rawTopExtSp, opts.smoothTopExtSp ?? rawTopExtSp);
+  const botExtSp = Math.max(rawBotExtSp, opts.smoothBotExtSp ?? rawBotExtSp);
+
+  const totalGrandH = layout.totalHeightSpaces * sp;
+  const neededH = (topExtSp + layout.totalHeightSpaces + botExtSp) * sp;
+
+  let fitScale = 1.0;
+  let virtWidth = opts.width;
+  let virtLeftSafe = leftSafe;
+  let trebleTopY: number;
+
+  if (neededH <= availH) {
+    const neutralTrebleY = bandTop + (availH - totalGrandH) * 0.46;
+    const minTrebleY = bandTop + topExtSp * sp;
+    const maxTrebleY = bandBot - totalGrandH - botExtSp * sp;
+    trebleTopY = Math.max(minTrebleY, Math.min(maxTrebleY, neutralTrebleY));
+  } else {
+    fitScale = Math.max(0.55, availH / neededH);
+    virtWidth = opts.width / fitScale;
+    virtLeftSafe = leftSafe / fitScale;
+    const virtAvailH = availH / fitScale;
+    const extraV = Math.max(0, virtAvailH - neededH);
+    trebleTopY = topExtSp * sp + extraV * 0.48;
+  }
+
+  const bassTopY = trebleTopY + (4 + layout.grandStaffGapSpaces) * sp;
+  const anchorScreenX = getEffectiveAnchorX(virtWidth, opts.anchorRatio, layout, virtLeftSafe);
+  const headerRightX = virtLeftSafe + layout.stickyHeaderWidthPx;
+  const worldOffsetX = anchorScreenX - opts.scrollX;
+  const screenAnchorX = anchorScreenX * fitScale;
+  const screenTopY =
+    fitScale < 0.9999
+      ? bandTop + (trebleTopY - topExtSp * sp) * fitScale
+      : trebleTopY - topExtSp * sp;
+  const screenBottomY =
+    fitScale < 0.9999
+      ? bandTop + (bassTopY + sp * 4 + botExtSp * sp) * fitScale
+      : bassTopY + sp * 4 + botExtSp * sp;
+
+  return {
+    bandTop,
+    bandBot,
+    availH,
+    topExtSp,
+    botExtSp,
+    rawTopExtSp,
+    rawBotExtSp,
+    fitScale,
+    trebleTopY,
+    bassTopY,
+    virtWidth,
+    virtLeftSafe,
+    anchorScreenX,
+    headerRightX,
+    worldOffsetX,
+    screenAnchorX,
+    screenTopY,
+    screenBottomY,
+  };
+}
+
+export function computePageFraming(layout: ScoreLayout, opts: RenderOptions): PageFraming {
+  const sp = layout.staffSpacePx;
+  const topSafe = Math.max(0, opts.topSafePx ?? 58);
+  const bottomSafe = Math.max(0, opts.bottomSafePx ?? 100);
+  const leftSafe = Math.max(0, opts.leftSafePx ?? 0);
+  const rightSafe = Math.max(0, opts.rightSafePx ?? 0);
+  const bandTop = topSafe;
+  const bandBot = Math.max(bandTop + 80, opts.height - bottomSafe);
+  const availH = bandBot - bandTop;
+  const showFingerings = opts.showFingerings !== false;
+
+  const marginX = Math.max(14, Math.min(44, opts.width * 0.035));
+  const startX = leftSafe + marginX;
+  const usableW = Math.max(200, opts.width - leftSafe - rightSafe - marginX * 2);
+  const headerW = layout.stickyHeaderWidthPx;
+
+  const buildSystems = (maxW: number): PageSystem[] => {
+    const out: PageSystem[] = [];
+    let curSys: RenderedMeasure[] = [];
+    let curW = headerW;
+    let startIdx = 0;
+    const pushSys = (ms: RenderedMeasure[], sIdx: number, cw: number) => {
+      const ext = computeSystemVerticalExtentsSp(ms, showFingerings);
+      out.push({ measures: ms, startIdx: sIdx, contentW: cw, ...ext });
+    };
+    for (let i = 0; i < layout.measures.length; i++) {
+      const m = layout.measures[i];
+      if (curSys.length > 0 && curW + m.width > maxW) {
+        pushSys(curSys, startIdx, curW);
+        curSys = [m];
+        curW = headerW + m.width;
+        startIdx = i;
+      } else {
+        curSys.push(m);
+        curW += m.width;
+      }
+    }
+    if (curSys.length > 0) pushSys(curSys, startIdx, curW);
+    return out;
+  };
+
+  let pageScale = 1.0;
+  let systems = buildSystems(usableW);
+  if (systems.length === 0) {
+    return { bandTop, bandBot, availH, pageScale, virtStartX: startX, visibleSystems: [] };
+  }
+
+  const curEv = layout.events[opts.currentEventIdx];
+  const activeMIdx = curEv ? curEv.measureIdx : 0;
+  let activeSysIdx = Math.max(
+    0,
+    systems.findIndex((s) => s.measures.some((m) => m.idx === activeMIdx))
+  );
+
+  const sys0 = systems[activeSysIdx];
+  const firstSysH = (sys0.topExtSp + layout.totalHeightSpaces + sys0.botExtSp + 0.6) * sp;
+  if (firstSysH > availH || sys0.contentW > usableW) {
+    pageScale = Math.max(
+      0.55,
+      Math.min(1, availH / firstSysH, usableW / Math.max(usableW, sys0.contentW))
+    );
+    systems = buildSystems(usableW / pageScale);
+    activeSysIdx = Math.max(
+      0,
+      systems.findIndex((s) => s.measures.some((m) => m.idx === activeMIdx))
+    );
+    const sys0After = systems[activeSysIdx];
+    const newFirstSysH = (sys0After.topExtSp + layout.totalHeightSpaces + sys0After.botExtSp + 0.6) * sp;
+    if (newFirstSysH * pageScale > availH) {
+      pageScale = Math.max(0.55, Math.min(pageScale, availH / newFirstSysH));
+    }
+  }
+
+  const virtAvailH = availH / pageScale;
+  const visibleSystems: PlacedPageSystem[] = [];
+  let curY = 0.3 * sp;
+
+  for (let si = activeSysIdx; si < systems.length; si++) {
+    const sys = systems[si];
+    const trebleTopY = curY + sys.topExtSp * sp;
+    const bassTopY = trebleTopY + (4 + layout.grandStaffGapSpaces) * sp;
+    const sysBottomY = bassTopY + sp * 4 + sys.botExtSp * sp;
+
+    // Strict no-occlusion break: stop before any system whose bottom extends below the safe band
+    if (si > activeSysIdx && sysBottomY > virtAvailH) break;
+
+    visibleSystems.push({
+      ...sys,
+      sysIdx: si,
+      trebleTopY,
+      bassTopY,
+      sysBottomY,
+      screenTopY: bandTop + (trebleTopY - sys.topExtSp * sp) * pageScale,
+      screenBottomY: bandTop + sysBottomY * pageScale,
+    });
+    curY = sysBottomY + sp * 1.4;
+  }
+
+  return {
+    bandTop,
+    bandBot,
+    availH,
+    pageScale,
+    virtStartX: startX / pageScale,
+    visibleSystems,
+  };
+}
+
+/**
+ * Render one Retina Canvas2D frame of the score in continuous A4 Ribbon mode OR wrapped A4 Page mode.
+ */
+export function renderScoreCanvas(
+  ctx: CanvasRenderingContext2D,
+  score: PianoScore,
+  layout: ScoreLayout,
+  opts: RenderOptions
+): void {
+  const pal = getPalette(opts.theme);
+  const { width, height, scrollX, currentEventIdx, isFollowing } = opts;
+  const sp = layout.staffSpacePx;
+  const matchedSet = new Set(opts.matchedPitches);
+  const showFingerings = opts.showFingerings !== false;
+
+  ctx.save();
+  // Full-bleed background BEFORE clipping so translucent header/dock keep crisp theme backdrop
+  ctx.fillStyle = pal.bg;
+  ctx.fillRect(0, 0, width, height);
+
+  if (opts.viewMode === 'page') {
+    renderPageMode(ctx, score, layout, opts, pal, matchedSet, showFingerings);
+    ctx.restore();
+    return;
+  }
+
+  const f = computeRibbonFraming(layout, opts);
+  const {
+    bandTop,
+    availH,
+    fitScale,
+    trebleTopY,
+    bassTopY,
+    virtWidth,
+    virtLeftSafe,
+    anchorScreenX,
+    headerRightX,
+    worldOffsetX,
+  } = f;
+  const totalGrandH = layout.totalHeightSpaces * sp;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, bandTop, width, availH);
+  ctx.clip();
+
+  if (fitScale < 0.9999) {
+    ctx.translate(0, bandTop);
+    ctx.scale(fitScale, fitScale);
+  }
+
+  // Soft vertical playhead glow column at anchorScreenX
+  const glowHalfW = sp * 2.1;
+  const grad = ctx.createLinearGradient(anchorScreenX - glowHalfW, 0, anchorScreenX + glowHalfW, 0);
+  grad.addColorStop(0, 'rgba(79,110,247,0)');
+  grad.addColorStop(0.5, pal.cursorGlow);
+  grad.addColorStop(1, 'rgba(79,110,247,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(anchorScreenX - glowHalfW, trebleTopY - sp * 3.2, glowHalfW * 2, totalGrandH + sp * 6.4);
+
+  // Continuous staff lines across the entire virtual viewport width
+  drawStaffLines(ctx, virtLeftSafe, virtWidth, trebleTopY, sp, pal.staffLine);
+  drawStaffLines(ctx, virtLeftSafe, virtWidth, bassTopY, sp, pal.staffLine);
+
+  // Draw visible measures (virtualized culling!)
+  const minWorldX = -worldOffsetX - sp * 8;
+  const maxWorldX = virtWidth - worldOffsetX + sp * 8;
+  const div = score.divisions || 48;
+
+  for (let i = 0; i < layout.measures.length; i++) {
+    const m = layout.measures[i];
+    if (m.x + m.width < minWorldX) continue;
+    if (m.x > maxWorldX) break;
+    drawMeasureContent(
+      ctx,
+      m,
+      layout.beamGroups.get(i) || [],
+      worldOffsetX,
+      trebleTopY,
+      bassTopY,
+      sp,
+      layout.grandStaffGapSpaces,
+      pal,
+      currentEventIdx,
+      matchedSet,
+      div,
+      false,
+      showFingerings
+    );
+  }
+
+  // Final double barline at end of piece
+  if (layout.measures.length > 0) {
+    const last = layout.measures[layout.measures.length - 1];
+    const ex = last.x + last.width + worldOffsetX;
+    if (ex > headerRightX && ex < virtWidth + 20) {
+      ctx.fillStyle = pal.barline;
+      ctx.fillRect(ex + sp * 0.25, trebleTopY, sp * 0.35, bassTopY + sp * 4 - trebleTopY);
+    }
+  }
+
+  // Crisp cursor playhead line at anchorScreenX
+  ctx.save();
+  ctx.strokeStyle = isFollowing ? pal.cursorLine : pal.inkDim;
+  ctx.globalAlpha = isFollowing ? 0.92 : 0.42;
+  ctx.lineWidth = Math.max(1.8, sp * 0.24);
+  ctx.beginPath();
+  ctx.moveTo(anchorScreenX, trebleTopY - sp * 2.2);
+  ctx.lineTo(anchorScreenX, bassTopY + sp * 5.6);
+  ctx.stroke();
+  ctx.restore();
+
+  // Sticky left grand-staff header (shifted past Dynamic Island via virtLeftSafe)
+  const headerFillH = fitScale < 0.9999 ? availH / fitScale : height;
+  ctx.save();
+  ctx.fillStyle = pal.headerBg;
+  ctx.fillRect(0, 0, headerRightX, headerFillH);
+  const fade = ctx.createLinearGradient(headerRightX, 0, headerRightX + sp * 1.2, 0);
+  fade.addColorStop(0, pal.headerBg);
+  fade.addColorStop(1, opts.theme === 'ivory' ? 'rgba(250,248,242,0)' : 'rgba(11,15,26,0)');
+  ctx.fillStyle = fade;
+  ctx.fillRect(headerRightX, 0, sp * 1.2, headerFillH);
+
+  ctx.strokeStyle = pal.headerBorder;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(headerRightX, trebleTopY - sp * 1.2);
+  ctx.lineTo(headerRightX, bassTopY + sp * 5.2);
+  ctx.stroke();
+
+  drawStaffLines(ctx, virtLeftSafe + sp * 1.85, headerRightX, trebleTopY, sp, pal.staffLine);
+  drawStaffLines(ctx, virtLeftSafe + sp * 1.85, headerRightX, bassTopY, sp, pal.staffLine);
+
+  ctx.strokeStyle = pal.barline;
+  ctx.lineWidth = Math.max(1.4, sp * 0.18);
+  ctx.beginPath();
+  ctx.moveTo(virtLeftSafe + sp * 1.85, trebleTopY);
+  ctx.lineTo(virtLeftSafe + sp * 1.85, bassTopY + sp * 4);
+  ctx.stroke();
+
+  ctx.save();
+  const grandH = bassTopY + sp * 4 - trebleTopY;
+  ctx.font = `${grandH}px "Bravura", serif`;
+  ctx.fillStyle = pal.ink;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillText(SMUFL.brace, virtLeftSafe + sp * 0.55, bassTopY + sp * 4);
+  ctx.restore();
+
+  const visibleM =
+    layout.measures.find((m) => m.x + m.width >= scrollX - sp * 4) || layout.measures[0];
+  const actKey = visibleM ? visibleM.key : 0;
+  const actTime = visibleM ? visibleM.time : ([4, 4] as [number, number]);
+  const actClefs = visibleM ? visibleM.clefs : (['G2', 'F4'] as [ClefCode, ClefCode]);
+
+  ctx.font = `${sp * 4}px "Bravura", serif`;
+  drawClef(ctx, virtLeftSafe + sp * 2.35, trebleTopY, sp, actClefs[0], pal.ink);
+  drawClef(ctx, virtLeftSafe + sp * 2.35, bassTopY, sp, actClefs[1], pal.ink);
+  const afterKeyX = drawKeySig(ctx, virtLeftSafe + sp * 5.5, trebleTopY, sp, actKey, actClefs[0], pal.ink);
+  drawKeySig(ctx, virtLeftSafe + sp * 5.5, bassTopY, sp, actKey, actClefs[1], pal.ink);
+  if (afterKeyX + sp * 1.2 < headerRightX) {
+    drawTimeSig(ctx, afterKeyX + sp * 1.25, trebleTopY, sp, actTime[0], actTime[1], pal.ink);
+    drawTimeSig(ctx, afterKeyX + sp * 1.25, bassTopY, sp, actTime[0], actTime[1], pal.ink);
+  }
+  ctx.restore();
+
+  ctx.restore();
+  ctx.restore();
+}
+
 function renderPageMode(
   ctx: CanvasRenderingContext2D,
   score: PianoScore,
@@ -2111,69 +2399,24 @@ function renderPageMode(
   matchedSet: Set<number>,
   showFingerings: boolean
 ): void {
-  const { width, height, currentEventIdx } = opts;
+  const { width, currentEventIdx } = opts;
   const sp = layout.staffSpacePx;
   const div = score.divisions || 48;
-  const topSafe = opts.topSafePx ?? 58;
-  const bottomSafe = opts.bottomSafePx ?? 100;
-  const leftSafe = Math.max(0, opts.leftSafePx ?? 0);
-  const rightSafe = Math.max(0, opts.rightSafePx ?? 0);
-  const marginX = Math.max(14, Math.min(44, width * 0.035));
-  const startX = leftSafe + marginX;
-  const usableW = Math.max(200, width - leftSafe - rightSafe - marginX * 2);
   const headerW = layout.stickyHeaderWidthPx;
-  const grandStaffH = layout.totalHeightSpaces * sp;
+  const pf = computePageFraming(layout, opts);
+  const startX = pf.virtStartX;
 
-  const systems: {
-    measures: RenderedMeasure[];
-    startIdx: number;
-    contentW: number;
-    topExtSp: number;
-    botExtSp: number;
-  }[] = [];
-  let curSys: RenderedMeasure[] = [];
-  let curW = headerW;
-  let startIdx = 0;
-  const pushSys = (ms: RenderedMeasure[], sIdx: number, cw: number) => {
-    const ext = computeSystemVerticalExtentsSp(ms, showFingerings);
-    systems.push({ measures: ms, startIdx: sIdx, contentW: cw, ...ext });
-  };
-
-  for (let i = 0; i < layout.measures.length; i++) {
-    const m = layout.measures[i];
-    if (curSys.length > 0 && curW + m.width > usableW) {
-      pushSys(curSys, startIdx, curW);
-      curSys = [m];
-      curW = headerW + m.width;
-      startIdx = i;
-    } else {
-      curSys.push(m);
-      curW += m.width;
-    }
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, pf.bandTop, width, pf.availH);
+  ctx.clip();
+  ctx.translate(0, pf.bandTop);
+  if (pf.pageScale < 0.9999) {
+    ctx.scale(pf.pageScale, pf.pageScale);
   }
-  if (curSys.length > 0) pushSys(curSys, startIdx, curW);
 
-  const curEv = layout.events[currentEventIdx];
-  const activeMIdx = curEv ? curEv.measureIdx : 0;
-  const activeSysIdx = Math.max(
-    0,
-    systems.findIndex((s) => s.measures.some((m) => m.idx === activeMIdx))
-  );
-
-  // Choose firstSys so activeSysIdx is always visible from the top (or packed cleanly)
-  const firstSys = activeSysIdx;
-  let curY = topSafe + sp * 1.6;
-
-  for (let si = firstSys; si < systems.length; si++) {
-    const sys = systems[si];
-    const trebleTopY = curY + sys.topExtSp * sp;
-    const bassTopY = trebleTopY + (4 + layout.grandStaffGapSpaces) * sp;
-    const sysBottomY = bassTopY + sp * 4 + sys.botExtSp * sp;
-
-    // Always draw at least the first system; stop when the next system would push off the bottom
-    if (si > firstSys && trebleTopY > height - bottomSafe + sp) break;
-    if (si > firstSys && sysBottomY - sys.botExtSp * sp > height - bottomSafe + sp * 2) break;
-
+  for (const sys of pf.visibleSystems) {
+    const { trebleTopY, bassTopY, sysIdx: si } = sys;
     const firstM = sys.measures[0];
     // Trim staff lines flush to the final barline of the system (no dangling empty lines!)
     const sysEndX = startX + sys.contentW;
@@ -2226,8 +2469,7 @@ function renderPageMode(
       );
       mx += m.width;
     }
-
-    // Advance curY with guaranteed clearance between systems
-    curY = trebleTopY + grandStaffH + Math.max(sp * 2.2, sys.botExtSp * sp + sp * 1.6);
   }
+
+  ctx.restore();
 }

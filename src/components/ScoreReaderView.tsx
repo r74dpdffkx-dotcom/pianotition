@@ -22,9 +22,9 @@ import { A4_STAFF_HEIGHT_MM, getStaffSpacePx } from '../lib/a4Calibration';
 import { midiToNameFr } from '../lib/audioDsp';
 import { PianoAudioEngine } from '../lib/audioEngine';
 import {
+  computeRibbonFraming,
   computeScoreLayout,
   findNearestEventAtX,
-  getEffectiveAnchorX,
   renderScoreCanvas,
 } from '../lib/engraver';
 import type {
@@ -76,6 +76,13 @@ export default function ScoreReaderView({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const safeProbeRef = useRef<HTMLDivElement | null>(null);
+  const headerRef = useRef<HTMLElement | null>(null);
+  const topBannerRef = useRef<HTMLDivElement | null>(null);
+  const dockRef = useRef<HTMLDivElement | null>(null);
+  const miniKbRef = useRef<HTMLDivElement | null>(null);
+  const overlaySafeRef = useRef({ top: 56, bottom: 120 });
+  const smoothRibbonExtRef = useRef({ top: 3.4, bot: 2.8, initialized: false });
+  const lastFramingRef = useRef({ fitScale: 1, anchorScreenX: 160 });
   const engineRef = useRef<PianoAudioEngine | null>(null);
 
   const [canvasSize, setCanvasSize] = useState({ width: 844, height: 320 });
@@ -191,6 +198,76 @@ export default function ScoreReaderView({
       window.removeEventListener('orientationchange', update);
     };
   }, []);
+
+  // Measure live DOM bounding boxes of all floating overlays (header, listening pill, bottom dock, mini keyboard)
+  useEffect(() => {
+    const measureOverlays = () => {
+      const container = containerRef.current;
+      if (!container) return;
+      const cRect = container.getBoundingClientRect();
+      if (cRect.height <= 0) return;
+
+      let topPx = safeInsets.top + 8;
+      for (const el of [headerRef.current, topBannerRef.current]) {
+        if (!el) continue;
+        const r = el.getBoundingClientRect();
+        if (r.height > 0) {
+          topPx = Math.max(topPx, Math.ceil(r.bottom - cRect.top) + 10);
+        }
+      }
+
+      let bottomPx = safeInsets.bottom + 8;
+      for (const el of [dockRef.current, miniKbRef.current]) {
+        if (!el) continue;
+        const r = el.getBoundingClientRect();
+        if (r.height > 0) {
+          bottomPx = Math.max(bottomPx, Math.ceil(cRect.bottom - r.top) + 10);
+        }
+      }
+
+      const maxCombined = Math.max(0, cRect.height - 90);
+      if (topPx + bottomPx > maxCombined) {
+        const excess = topPx + bottomPx - maxCombined;
+        const total = Math.max(1, topPx + bottomPx);
+        topPx = Math.max(0, Math.floor(topPx - (excess * topPx) / total));
+        bottomPx = Math.max(0, Math.floor(bottomPx - (excess * bottomPx) / total));
+      }
+
+      overlaySafeRef.current = { top: topPx, bottom: bottomPx };
+    };
+
+    measureOverlays();
+    const raf = requestAnimationFrame(measureOverlays);
+    const ro = new ResizeObserver(measureOverlays);
+    for (const el of [
+      containerRef.current,
+      headerRef.current,
+      topBannerRef.current,
+      dockRef.current,
+      miniKbRef.current,
+    ]) {
+      if (el) ro.observe(el);
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+  }, [
+    controlsVisible,
+    isMicActive,
+    isDemoActive,
+    micError,
+    prefs.showMiniKeyboard,
+    prefs.viewMode,
+    canvasSize,
+    safeInsets,
+    workGroup,
+  ]);
+
+  // Reset smoothed vertical ribbon extents whenever score or scale/fingering toggles change
+  useEffect(() => {
+    smoothRibbonExtRef.current.initialized = false;
+  }, [score.id, prefs.showFingerings, prefs.zoomFactor]);
 
   // Screen Wake Lock management (signature green pill "Écran actif"!)
   const requestWakeLock = async () => {
@@ -420,8 +497,7 @@ export default function ScoreReaderView({
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      const compactLand = canvasSize.height <= 480 && canvasSize.width > canvasSize.height;
-      renderScoreCanvas(ctx, score, layout, {
+      const baseOpts = {
         theme: st.prefs.theme,
         scrollX: scrollXRef.current,
         width: canvasSize.width,
@@ -433,13 +509,41 @@ export default function ScoreReaderView({
         confidence: st.confidence,
         viewMode: st.prefs.viewMode,
         showFingerings: st.prefs.showFingerings,
-        topSafePx: st.controlsVisible ? st.safeInsets.top + 42 : st.safeInsets.top + 8,
-        bottomSafePx: st.controlsVisible
-          ? st.safeInsets.bottom + (compactLand ? 58 : 116)
-          : st.safeInsets.bottom + 8,
+        topSafePx: overlaySafeRef.current.top,
+        bottomSafePx: overlaySafeRef.current.bottom,
         leftSafePx: st.safeInsets.left,
         rightSafePx: st.safeInsets.right,
-      });
+      };
+
+      if (st.prefs.viewMode === 'ribbon') {
+        const f0 = computeRibbonFraming(layout, baseOpts);
+        const sm = smoothRibbonExtRef.current;
+        if (!sm.initialized) {
+          sm.top = f0.rawTopExtSp;
+          sm.bot = f0.rawBotExtSp;
+          sm.initialized = true;
+        } else {
+          // Rise immediately when taller notes/fingerings enter view (zero occlusion); ease smoothly back down
+          sm.top =
+            f0.rawTopExtSp >= sm.top
+              ? f0.rawTopExtSp
+              : sm.top + (f0.rawTopExtSp - sm.top) * Math.min(1, dt * 6);
+          sm.bot =
+            f0.rawBotExtSp >= sm.bot
+              ? f0.rawBotExtSp
+              : sm.bot + (f0.rawBotExtSp - sm.bot) * Math.min(1, dt * 6);
+        }
+        const finalOpts = { ...baseOpts, smoothTopExtSp: sm.top, smoothBotExtSp: sm.bot };
+        const fFinal = computeRibbonFraming(layout, finalOpts);
+        lastFramingRef.current = {
+          fitScale: fFinal.fitScale,
+          anchorScreenX: fFinal.anchorScreenX,
+        };
+        renderScoreCanvas(ctx, score, layout, finalOpts);
+      } else {
+        lastFramingRef.current = { fitScale: 1, anchorScreenX: 0 };
+        renderScoreCanvas(ctx, score, layout, baseOpts);
+      }
 
       rafId = requestAnimationFrame(frame);
     };
@@ -460,8 +564,10 @@ export default function ScoreReaderView({
 
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!isDraggingRef.current) return;
-    const dx = e.clientX - dragStartXRef.current;
-    if (Math.abs(dx) > 6) dragMovedRef.current = true;
+    const rawDx = e.clientX - dragStartXRef.current;
+    if (Math.abs(rawDx) > 6) dragMovedRef.current = true;
+    const scale = Math.max(0.55, lastFramingRef.current.fitScale);
+    const dx = rawDx / scale;
     const nextX = Math.max(
       layout.eventXMin - 40,
       Math.min(layout.eventXMax + 120, dragStartScrollRef.current - dx)
@@ -476,14 +582,9 @@ export default function ScoreReaderView({
     if (!dragMovedRef.current) {
       // Tap jumps to nearest note/event or toggles controls if tapping center empty space
       const rect = e.currentTarget.getBoundingClientRect();
-      const localX = e.clientX - rect.left;
-      const anchorX = getEffectiveAnchorX(
-        canvasSize.width,
-        prefs.lookAheadAnchor,
-        layout,
-        safeInsets.left
-      );
-      const worldX = localX - anchorX + scrollXRef.current;
+      const scale = Math.max(0.55, lastFramingRef.current.fitScale);
+      const localVirtX = (e.clientX - rect.left) / scale;
+      const worldX = localVirtX - lastFramingRef.current.anchorScreenX + scrollXRef.current;
       const nearest = findNearestEventAtX(layout, worldX);
       if (Math.abs((layout.events[nearest]?.x ?? 0) - worldX) < 70) {
         lastEvIdxRef.current = nearest;
@@ -667,20 +768,21 @@ export default function ScoreReaderView({
       {/* Top floating pill bar inspired by IMG_7128.png */}
       {controlsVisible && (
         <header
-          className="pointer-events-none absolute left-0 right-0 top-0 z-30 flex items-center justify-between gap-2 px-3 py-2"
+          ref={headerRef}
+          className="pointer-events-none absolute left-0 right-0 top-0 z-30 flex items-center justify-between gap-1.5 px-2 py-2 sm:gap-2 sm:px-3"
           style={{
             paddingTop: 'calc(var(--app-safe-top) + 6px)',
-            paddingLeft: 'calc(var(--safe-left) + 12px)',
-            paddingRight: 'calc(var(--safe-right) + 12px)',
+            paddingLeft: 'calc(var(--safe-left) + 8px)',
+            paddingRight: 'calc(var(--safe-right) + 8px)',
           }}
         >
-          <div className="pointer-events-auto flex min-w-0 items-center gap-1.5">
+          <div className="pointer-events-auto flex min-w-0 items-center gap-1 sm:gap-1.5">
             <button
               onClick={() => {
                 engineRef.current?.stopAll();
                 onBack();
               }}
-              className="glass-pill flex shrink-0 items-center gap-1 rounded-full px-3 py-1.5 text-xs font-semibold text-[#A5BCFF] transition hover:bg-white/15"
+              className="glass-pill flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-1.5 text-xs font-semibold text-[#A5BCFF] transition hover:bg-white/15 sm:px-3"
             >
               <ChevronLeft className="h-4 w-4" />
               <span className="hidden sm:inline">Catalogue</span>
@@ -708,7 +810,7 @@ export default function ScoreReaderView({
                     setShowMixer(false);
                     setShowTempo(false);
                   }}
-                  className="glass-pill flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium text-white transition hover:bg-white/15"
+                  className="glass-pill flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-1.5 text-xs font-medium text-white transition hover:bg-white/15 sm:gap-1.5 sm:px-3"
                 >
                   <ListMusic className="h-3.5 w-3.5 text-[#93ADFF]" />
                   <span className="hidden md:inline">Mouvements</span>
@@ -718,32 +820,59 @@ export default function ScoreReaderView({
                 <button
                   disabled={!prevMovId}
                   onClick={() => prevMovId && onSwitchScoreId(prevMovId)}
-                  className="glass-pill hidden items-center gap-0.5 rounded-full px-2.5 py-1.5 text-[11px] font-medium text-slate-200 disabled:opacity-35 lg:flex"
+                  className="glass-pill hidden items-center gap-0.5 whitespace-nowrap rounded-full px-2.5 py-1.5 text-[11px] font-medium text-slate-200 disabled:opacity-35 lg:flex"
                 >
                   <ChevronLeft className="h-3 w-3" /> Précédent
                 </button>
                 <button
                   disabled={!nextMovId}
                   onClick={() => nextMovId && onSwitchScoreId(nextMovId)}
-                  className="glass-pill hidden items-center gap-0.5 rounded-full px-2.5 py-1.5 text-[11px] font-medium text-slate-200 disabled:opacity-35 lg:flex"
+                  className="glass-pill hidden items-center gap-0.5 whitespace-nowrap rounded-full px-2.5 py-1.5 text-[11px] font-medium text-slate-200 disabled:opacity-35 lg:flex"
                 >
                   Suivant <ChevronRight className="h-3 w-3" />
                 </button>
               </div>
             )}
 
-            <div className="hidden min-w-0 flex-col pl-1 md:flex">
-              <div className="truncate text-xs font-semibold">{score.title}</div>
-              <div className={`truncate text-[10px] ${isIvory ? 'text-slate-600' : 'text-slate-400'}`}>
-                {score.composer} · {score.pianoYears} · {lookAheadPct}% d’avance
+            {(!isCompactLandscape || !isListening || micError) && (
+              <div className="hidden min-w-0 flex-col pl-1 md:flex">
+                <div className="truncate text-xs font-semibold">{score.title}</div>
+                <div className={`truncate text-[10px] ${isIvory ? 'text-slate-600' : 'text-slate-400'}`}>
+                  {score.composer} · {score.pianoYears} · {lookAheadPct}% d’avance
+                </div>
               </div>
-            </div>
+            )}
           </div>
 
-          <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
+          {/* Inline compact listening pill during compact landscape so we never stack a second top row over notes */}
+          {isCompactLandscape && isListening && !micError && (
+            <div className="glass-pill flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full px-2.5 py-1 text-[10px] text-slate-200">
+              <span className="relative flex h-2 w-2">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
+              </span>
+              <span className="font-medium text-emerald-300">
+                {isDemoActive ? 'Démo' : 'Écoute'}
+              </span>
+              <div className="h-1.5 w-10 overflow-hidden rounded-full bg-white/10">
+                <div
+                  className="h-full rounded-full bg-emerald-400 transition-all duration-75"
+                  style={{ width: `${Math.round(rmsLevel * 100)}%` }}
+                />
+              </div>
+              {prefs.showDetectedNotes && topPitches.length > 0 && (
+                <span className="hidden font-mono text-[10px] text-[#A5BCFF] lg:inline">
+                  {topPitches.slice(0, 3).map(midiToNameFr).join(' · ')}
+                </span>
+              )}
+              <span className="text-[10px] text-slate-400">{Math.round(confidence * 100)}%</span>
+            </div>
+          )}
+
+          <div className="pointer-events-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
             <button
               onClick={() => onUpdatePrefs({ showFingerings: !prefs.showFingerings })}
-              className={`flex items-center gap-1 rounded-full px-2.5 py-1.5 text-[11px] font-medium transition ${
+              className={`flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-1.5 text-[11px] font-medium transition sm:px-2.5 ${
                 prefs.showFingerings ? 'cobalt-pill' : 'glass-pill text-slate-300 hover:bg-white/15'
               }`}
               title={prefs.showFingerings ? 'Masquer les doigtés' : 'Afficher les doigtés'}
@@ -755,7 +884,7 @@ export default function ScoreReaderView({
 
             <button
               onClick={onOpenCalibration}
-              className="glass-pill flex items-center gap-1 rounded-full px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition hover:bg-white/15"
+              className="glass-pill flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-1.5 text-[11px] font-medium text-slate-200 transition hover:bg-white/15 sm:px-2.5"
               title="Calibrage taille réelle A4"
             >
               <Ruler className="h-3.5 w-3.5 text-[#93ADFF]" />
@@ -764,7 +893,7 @@ export default function ScoreReaderView({
 
             <button
               onClick={() => onUpdatePrefs({ theme: isIvory ? 'night' : 'ivory' })}
-              className="glass-pill flex h-8 w-8 items-center justify-center rounded-full text-slate-200 transition hover:bg-white/15"
+              className="glass-pill flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-slate-200 transition hover:bg-white/15"
               title="Basculer thème Nuit / Papier Ivoire"
               aria-label="Changer le thème"
             >
@@ -773,7 +902,7 @@ export default function ScoreReaderView({
 
             <button
               onClick={toggleWakeLock}
-              className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition ${
+              className={`flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-1.5 text-xs font-semibold transition sm:gap-1.5 sm:px-3 ${
                 wakeLockActive ? 'emerald-pill' : 'glass-pill text-slate-300'
               }`}
               title="Maintenir l'écran allumé"
@@ -825,11 +954,16 @@ export default function ScoreReaderView({
         </div>
       )}
 
-      {/* Compact live acoustic indicator strip (top-center subtle) */}
-      {(isListening || micError) && (
+      {/* Compact live acoustic indicator strip (only separate row when error, portrait, or header hidden) */}
+      {(micError || (isListening && (!isCompactLandscape || !controlsVisible))) && (
         <div
+          ref={topBannerRef}
           className="pointer-events-none absolute left-1/2 z-20 -translate-x-1/2"
-          style={{ top: 'calc(var(--app-safe-top) + 50px)' }}
+          style={{
+            top: controlsVisible
+              ? 'calc(var(--app-safe-top) + 50px)'
+              : 'calc(var(--app-safe-top) + 8px)',
+          }}
         >
           {micError ? (
             <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-rose-500/40 bg-rose-950/90 px-4 py-1.5 text-xs text-rose-200 shadow-lg">
@@ -839,8 +973,8 @@ export default function ScoreReaderView({
               </button>
             </div>
           ) : (
-            <div className="glass-pill flex items-center gap-2.5 rounded-full px-3.5 py-1 text-[11px] text-slate-200">
-              <span className="relative flex h-2 w-2">
+            <div className="glass-pill flex items-center gap-2 whitespace-nowrap rounded-full px-3.5 py-1 text-[11px] text-slate-200 sm:gap-2.5">
+              <span className="relative flex h-2 w-2 shrink-0">
                 <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
                 <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
               </span>
@@ -869,9 +1003,6 @@ export default function ScoreReaderView({
       <div
         ref={containerRef}
         className="relative flex-1 touch-none overflow-hidden"
-        style={{
-          paddingBottom: prefs.showMiniKeyboard ? '44px' : '0px',
-        }}
       >
         <canvas
           ref={canvasRef}
@@ -899,10 +1030,13 @@ export default function ScoreReaderView({
         }
         return (
           <div
+            ref={miniKbRef}
             className="pointer-events-none absolute left-1/2 z-20 flex h-10 max-w-[96vw] -translate-x-1/2 items-stretch gap-px overflow-hidden rounded-lg border border-white/15 bg-black/70 p-1 backdrop-blur-md"
             style={{
-              bottom: isCompactLandscape
-                ? 'calc(var(--safe-bottom) + 64px)'
+              bottom: !controlsVisible
+                ? 'calc(var(--safe-bottom) + 8px)'
+                : isCompactLandscape
+                ? 'calc(var(--safe-bottom) + 56px)'
                 : 'calc(var(--safe-bottom) + 124px)',
             }}
           >
@@ -1156,6 +1290,7 @@ export default function ScoreReaderView({
       {/* Subtle non-blocking rotate hint on narrow portrait mobile */}
       {isNarrowPortrait && !isListening && !micError && controlsVisible && (
         <div
+          ref={topBannerRef}
           className="pointer-events-none absolute left-1/2 z-20 -translate-x-1/2"
           style={{ top: 'calc(var(--app-safe-top) + 54px)' }}
         >
@@ -1168,15 +1303,20 @@ export default function ScoreReaderView({
       {/* Signature floating frosted bottom dock matching IMG_7128.png (single-row in compact iPhone landscape!) */}
       {controlsVisible && (
         <div
-          className="pointer-events-none absolute bottom-0 left-0 right-0 z-30 flex justify-center px-3 pb-2"
+          className="pointer-events-none absolute bottom-0 left-0 right-0 z-30 flex justify-center px-3"
           style={{
-            paddingBottom: 'calc(var(--safe-bottom) + 8px)',
+            paddingBottom: isCompactLandscape
+              ? 'calc(var(--safe-bottom) + 4px)'
+              : 'calc(var(--safe-bottom) + 8px)',
             paddingLeft: 'calc(var(--safe-left) + 12px)',
             paddingRight: 'calc(var(--safe-right) + 12px)',
           }}
         >
           {isCompactLandscape ? (
-            <div className="glass-dock pointer-events-auto flex w-full max-w-4xl items-center gap-2.5 rounded-full px-2.5 py-1.5">
+            <div
+              ref={dockRef}
+              className="glass-dock pointer-events-auto flex w-full max-w-4xl items-center gap-2.5 rounded-full px-2.5 py-1"
+            >
               <button
                 onClick={() => void handleToggleMic()}
                 className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition active:scale-95 ${
@@ -1262,7 +1402,10 @@ export default function ScoreReaderView({
               </button>
             </div>
           ) : (
-            <div className="glass-dock pointer-events-auto flex w-full max-w-xl flex-col gap-2 rounded-[26px] px-3.5 py-2.5">
+            <div
+              ref={dockRef}
+              className="glass-dock pointer-events-auto flex w-full max-w-xl flex-col gap-2 rounded-[26px] px-3.5 py-2.5"
+            >
               {/* Row 1: Play/Mic circle + Progress bar */}
               <div className="flex items-center gap-3">
                 <button
